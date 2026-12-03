@@ -3,6 +3,7 @@ package com.peanutbutter.jelly.chartkit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.UUID
+import kotlin.math.roundToInt
 
 @Serializable
 data class ArrangementSectionRef(
@@ -12,6 +13,8 @@ data class ArrangementSectionRef(
     val colorHex: String? = null,
     val startTime: Double? = null,
     val endTime: Double? = null,
+    val trimStartFraction: Double? = null,
+    val trimEndFraction: Double? = null,
 )
 
 @Serializable
@@ -28,6 +31,8 @@ data class ResolvedChartSection(
     val arrangementSection: ArrangementSectionRef,
     val chartSection: ChartSection?,
     val matchReason: SectionMatchReason,
+    val isSliced: Boolean = false,
+    val sliceLabel: String? = null,
 ) {
     val id: String get() = arrangementSection.id
 }
@@ -36,6 +41,8 @@ data class GroupedChartSection(
     val arrangementSections: List<ArrangementSectionRef>,
     val chartSection: ChartSection?,
     val matchReason: SectionMatchReason,
+    val isSliced: Boolean = false,
+    val sliceLabel: String? = null,
 ) {
     init {
         require(arrangementSections.isNotEmpty()) { "GroupedChartSection requires at least one arrangementSection" }
@@ -180,20 +187,34 @@ object SectionMapper {
 
         return arrangementSections.map { arrSec ->
             // 1. Explicit ID binding
-            chart.sectionBindings.firstOrNull { it.arrangementSectionId == arrSec.id }
-                ?.let { chartById[it.chartSectionId] }
-                ?.let { return@map ResolvedChartSection(arrSec, it, SectionMatchReason.EXPLICIT_ID) }
+            val idBinding = chart.sectionBindings.firstOrNull { it.arrangementSectionId == arrSec.id }
+            if (idBinding != null) {
+                val target = chartById[idBinding.chartSectionId]
+                if (target != null) {
+                    val (sliced, isSliced, sliceLabel) = applySlice(target, idBinding, arrSec)
+                    return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.EXPLICIT_ID, isSliced, sliceLabel)
+                }
+            }
 
-            // 2. Explicit name binding
+            // 2. Explicit name binding (only when not scoped to a different arrangementSectionId)
             val arrNormExact = normalizeExact(arrSec.name)
-            chart.sectionBindings.firstOrNull { normalizeExact(it.arrangementSectionName) == arrNormExact }
-                ?.let { chartById[it.chartSectionId] }
-                ?.let { return@map ResolvedChartSection(arrSec, it, SectionMatchReason.EXPLICIT_NAME) }
+            val nameBinding = chart.sectionBindings.firstOrNull {
+                (it.arrangementSectionId == null || it.arrangementSectionId == arrSec.id) &&
+                    normalizeExact(it.arrangementSectionName) == arrNormExact
+            }
+            if (nameBinding != null) {
+                val target = chartById[nameBinding.chartSectionId]
+                if (target != null) {
+                    val (sliced, isSliced, sliceLabel) = applySlice(target, nameBinding, arrSec)
+                    return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.EXPLICIT_NAME, isSliced, sliceLabel)
+                }
+            }
 
             // 3. Exact normalized name match (occurrence-aware)
             val exactMatches = chart.sections.filter { normalizeExact(it.name) == arrNormExact }
             pickOccurrence("exact:$arrNormExact", exactMatches)?.let {
-                return@map ResolvedChartSection(arrSec, it, SectionMatchReason.EXACT_NAME)
+                val (sliced, isSliced, sliceLabel) = applySlice(it, null, arrSec)
+                return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.EXACT_NAME, isSliced, sliceLabel)
             }
 
             // 4. Base-name match
@@ -201,7 +222,8 @@ object SectionMapper {
             if (arrBase.isNotEmpty()) {
                 val baseMatches = chart.sections.filter { SectionAbbreviation.normalizedBaseName(it.name) == arrBase }
                 pickOccurrence("base:$arrBase", baseMatches)?.let {
-                    return@map ResolvedChartSection(arrSec, it, SectionMatchReason.BASE_NAME)
+                    val (sliced, isSliced, sliceLabel) = applySlice(it, null, arrSec)
+                    return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.BASE_NAME, isSliced, sliceLabel)
                 }
             }
 
@@ -210,14 +232,16 @@ object SectionMapper {
             val arrAbbrBase = arrAbbr.filter { !it.isDigit() }
             val abbrMatches = chart.sections.filter { it.abbreviation.lowercase() == arrAbbr }
             pickOccurrence("abbr:$arrAbbr", abbrMatches)?.let {
-                return@map ResolvedChartSection(arrSec, it, SectionMatchReason.ABBREVIATION)
+                val (sliced, isSliced, sliceLabel) = applySlice(it, null, arrSec)
+                return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.ABBREVIATION, isSliced, sliceLabel)
             }
             if (arrAbbrBase.isNotEmpty()) {
                 val abbrBaseMatches = chart.sections.filter {
                     it.abbreviation.lowercase().filter { ch -> !ch.isDigit() } == arrAbbrBase
                 }
                 pickOccurrence("abbrBase:$arrAbbrBase", abbrBaseMatches)?.let {
-                    return@map ResolvedChartSection(arrSec, it, SectionMatchReason.ABBREVIATION)
+                    val (sliced, isSliced, sliceLabel) = applySlice(it, null, arrSec)
+                    return@map ResolvedChartSection(arrSec, sliced, SectionMatchReason.ABBREVIATION, isSliced, sliceLabel)
                 }
             }
 
@@ -226,17 +250,62 @@ object SectionMapper {
         }
     }
 
+    private fun applySlice(
+        section: ChartSection,
+        binding: SectionBinding?,
+        arrangementSection: ArrangementSectionRef,
+    ): Triple<ChartSection, Boolean, String?> {
+        val contentIndices = section.lines.indices.filter { section.lines[it].kind != ChartLineKind.EMPTY }
+        if (contentIndices.isEmpty()) return Triple(section, false, null)
+        val n = contentIndices.size
+
+        if (binding?.startLineIndex != null || binding?.endLineIndex != null) {
+            val rawStart = (binding.startLineIndex ?: 0).coerceIn(0, n - 1)
+            val rawEnd = (binding.endLineIndex ?: (n - 1)).coerceIn(rawStart, n - 1)
+            if (rawStart == 0 && rawEnd == n - 1) return Triple(section, false, null)
+            val slicedLines = section.lines.subList(contentIndices[rawStart], contentIndices[rawEnd] + 1)
+            val label = if (rawStart == rawEnd) "LINE ${rawStart + 1}" else "LINES ${rawStart + 1}–${rawEnd + 1}"
+            return Triple(section.copy(lines = slicedLines), true, label)
+        }
+
+        if (arrangementSection.trimStartFraction != null || arrangementSection.trimEndFraction != null) {
+            val fStart = (arrangementSection.trimStartFraction ?: 0.0).coerceIn(0.0, 1.0)
+            val fEnd = (arrangementSection.trimEndFraction ?: 1.0).coerceIn(fStart, 1.0)
+            if (fStart <= 0.02 && fEnd >= 0.98) return Triple(section, false, null)
+            val startIdx = (fStart * n).roundToInt().coerceIn(0, n - 1)
+            val endExclusive = (fEnd * n).roundToInt().coerceIn(startIdx + 1, n)
+            val endIdx = endExclusive - 1
+            if (startIdx == 0 && endIdx == n - 1) return Triple(section, false, null)
+            val slicedLines = section.lines.subList(contentIndices[startIdx], contentIndices[endIdx] + 1)
+            val label = when {
+                fStart <= 0.02 && fEnd <= 0.60 -> "1ST HALF"
+                fStart >= 0.40 && fEnd >= 0.98 -> "2ND HALF"
+                else -> "PARTIAL"
+            }
+            return Triple(section.copy(lines = slicedLines), true, label)
+        }
+
+        return Triple(section, false, null)
+    }
+
     fun groupConsecutive(resolved: List<ResolvedChartSection>): List<GroupedChartSection> {
         val groups = mutableListOf<GroupedChartSection>()
         for (item in resolved) {
             val last = groups.lastOrNull()
             val lastChartId = last?.chartSection?.id
             val curChartId = item.chartSection?.id
-            if (last != null && lastChartId != null && lastChartId == curChartId) {
+            if (last != null &&
+                lastChartId != null &&
+                lastChartId == curChartId &&
+                last.chartSection?.lines == item.chartSection?.lines &&
+                last.sliceLabel == item.sliceLabel
+            ) {
                 groups[groups.lastIndex] = GroupedChartSection(
                     arrangementSections = last.arrangementSections + item.arrangementSection,
                     chartSection = last.chartSection,
                     matchReason = last.matchReason,
+                    isSliced = last.isSliced,
+                    sliceLabel = last.sliceLabel,
                 )
             } else {
                 groups.add(
@@ -244,6 +313,8 @@ object SectionMapper {
                         arrangementSections = listOf(item.arrangementSection),
                         chartSection = item.chartSection,
                         matchReason = item.matchReason,
+                        isSliced = item.isSliced,
+                        sliceLabel = item.sliceLabel,
                     )
                 )
             }

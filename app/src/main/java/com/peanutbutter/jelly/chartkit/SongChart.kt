@@ -74,6 +74,8 @@ data class SectionBinding(
     val arrangementSectionId: String? = null,
     val arrangementSectionName: String,
     val chartSectionId: String,
+    val startLineIndex: Int? = null,
+    val endLineIndex: Int? = null,
 )
 
 @Serializable

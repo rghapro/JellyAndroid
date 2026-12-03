@@ -971,6 +971,18 @@ private fun SectionCard(
                     fontWeight = FontWeight.ExtraBold,
                     color = accent,
                 )
+                group.sliceLabel?.let { sliceLabel ->
+                    Text(
+                        text = sliceLabel,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFF9800),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xFFFF9800).copy(alpha = 0.18f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
                 if (group.spanCount > 1) {
                     val partIdx = if (isActive) activePartIndex else null
                     if (partIdx != null) {

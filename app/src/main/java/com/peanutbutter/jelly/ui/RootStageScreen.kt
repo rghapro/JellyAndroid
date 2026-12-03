@@ -381,7 +381,7 @@ private fun HostDiscoveryDialog(
 
                 if (hosts.isEmpty()) {
                     Text(
-                        "No PeanutButter hosts found yet. Make sure PeanutButter is running on the same Wi-Fi.",
+                        if (isScanning) "Searching for Host..." else "No hosts found yet. Make sure PeanutButter is running on the same Wi-Fi.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                     )

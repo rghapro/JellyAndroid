@@ -108,6 +108,56 @@ class JellyChartKitParityTest {
     }
 
     @Test
+    fun trimmedAndSplitSectionSlicing() {
+        val lines = (1..4).map { idx ->
+            ChartLine(kind = ChartLineKind.LYRICS_ONLY, segments = listOf(ChordLyricSegment(lyric = "Line $idx")))
+        }
+        val chorus = ChartSection(name = "Chorus", lines = lines)
+        val explicitId = "explicit-chorus-id"
+        val chart = SongChart(
+            title = "Test",
+            baseKey = "C",
+            sections = listOf(chorus),
+            sectionBindings = listOf(
+                SectionBinding(
+                    arrangementSectionId = explicitId,
+                    arrangementSectionName = "Chorus",
+                    chartSectionId = chorus.id,
+                    startLineIndex = 2,
+                    endLineIndex = 3,
+                )
+            ),
+        )
+
+        val splitArr = listOf(
+            ArrangementSectionRef(name = "Chorus", trimStartFraction = 0.0, trimEndFraction = 0.5),
+            ArrangementSectionRef(name = "Chorus", trimStartFraction = 0.5, trimEndFraction = 1.0),
+        )
+        val splitGrouped = SectionMapper.groupConsecutive(SectionMapper.resolve(splitArr, chart))
+        assertEquals(2, splitGrouped.size)
+        assertEquals("1ST HALF", splitGrouped[0].sliceLabel)
+        assertEquals(listOf("Line 1", "Line 2"), splitGrouped[0].chartSection?.lines?.map { it.plainLyrics })
+        assertEquals("2ND HALF", splitGrouped[1].sliceLabel)
+        assertEquals(listOf("Line 3", "Line 4"), splitGrouped[1].chartSection?.lines?.map { it.plainLyrics })
+
+        val overrideArr = listOf(
+            ArrangementSectionRef(id = explicitId, name = "Chorus", trimStartFraction = 0.0, trimEndFraction = 0.5),
+        )
+        val overrideResolved = SectionMapper.resolve(overrideArr, chart)
+        assertEquals("LINES 3–4", overrideResolved[0].sliceLabel)
+        assertEquals(listOf("Line 3", "Line 4"), overrideResolved[0].chartSection?.lines?.map { it.plainLyrics })
+
+        val jitterArr = listOf(
+            ArrangementSectionRef(name = "Chorus", trimStartFraction = 0.0, trimEndFraction = 0.5000010416644965),
+            ArrangementSectionRef(name = "Chorus", trimStartFraction = 0.4999989583355037, trimEndFraction = 1.0),
+        )
+        val jitterGrouped = SectionMapper.groupConsecutive(SectionMapper.resolve(jitterArr, chart))
+        assertEquals(2, jitterGrouped.size)
+        assertEquals(listOf("Line 1", "Line 2"), jitterGrouped[0].chartSection?.lines?.map { it.plainLyrics })
+        assertEquals(listOf("Line 3", "Line 4"), jitterGrouped[1].chartSection?.lines?.map { it.plainLyrics })
+    }
+
+    @Test
     fun syncProtocolGoldenFixtureRoundTrip() {
         @Serializable
         data class FixtureEnvelope(
