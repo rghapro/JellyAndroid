@@ -1,0 +1,144 @@
+package com.peanutbutter.jelly.chartkit
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class ChordNotationMode {
+    @SerialName("chords") CHORDS,
+    @SerialName("nashvilleNumbers") NASHVILLE_NUMBERS,
+}
+
+@Serializable
+enum class ChartDisplayMode {
+    @SerialName("chordsAndLyrics") CHORDS_AND_LYRICS,
+    @SerialName("chordsOnly") CHORDS_ONLY,
+    @SerialName("lyricsOnly") LYRICS_ONLY,
+}
+
+@Serializable
+data class ParsedChord(
+    val root: NotePitch,
+    val quality: String = "",
+    val bass: NotePitch? = null,
+    val originalText: String = "${root.name(false)}$quality${bass?.let { "/${it.name(false)}" } ?: ""}",
+)
+
+object ChordParser {
+    private val qualityKeywords = listOf("maj", "min", "dim", "aug", "sus", "add", "dom", "no")
+    private val qualityChars = setOf('m', 'M', '#', 'b', '♯', '♭', '+', '-', '°', 'ø', '(', ')', ' ')
+
+    fun parse(raw: String): ParsedChord? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+
+        val slashParts = trimmed.split('/')
+        if (slashParts.size > 2) return null
+
+        val mainPart = slashParts[0]
+        if (mainPart.isEmpty()) return null
+
+        var bassPitch: NotePitch? = null
+        if (slashParts.size == 2) {
+            val bassStr = slashParts[1]
+            val parsedBass = NotePitch.parse(bassStr) ?: return null
+            bassPitch = parsedBass.first
+        }
+
+        val firstChar = mainPart.firstOrNull() ?: return null
+        if (firstChar !in 'A'..'G') return null
+
+        val rootLen = if (mainPart.length >= 2 && mainPart[1] in setOf('#', 'b', '♯', '♭')) 2 else 1
+        val rootToken = mainPart.substring(0, rootLen)
+        val parsedRoot = NotePitch.parse(rootToken) ?: return null
+
+        val quality = mainPart.substring(rootLen)
+        if (!isValidQuality(quality)) return null
+
+        return ParsedChord(root = parsedRoot.first, quality = quality, bass = bassPitch, originalText = trimmed)
+    }
+
+    private fun isValidQuality(quality: String): Boolean {
+        if (quality.isEmpty()) return true
+        var idx = 0
+        while (idx < quality.length) {
+            val lowerRemaining = quality.substring(idx).lowercase()
+            var matched = false
+            for (kw in qualityKeywords) {
+                if (lowerRemaining.startsWith(kw)) {
+                    idx += kw.length
+                    matched = true
+                    break
+                }
+            }
+            if (matched) continue
+
+            val ch = quality[idx]
+            if (ch.isDigit() || ch in qualityChars) {
+                idx += 1
+                continue
+            }
+            return false
+        }
+        return true
+    }
+}
+
+object ChordFormatter {
+    private val majorScaleDegrees = mapOf(
+        0 to "1", 1 to "b2", 2 to "2", 3 to "b3",
+        4 to "3", 5 to "4", 6 to "#4", 7 to "5",
+        8 to "b6", 9 to "6", 10 to "b7", 11 to "7",
+    )
+
+    private val minorScaleDegrees = mapOf(
+        0 to "1", 1 to "b2", 2 to "2", 3 to "3",
+        4 to "#3", 5 to "4", 6 to "#4", 7 to "5",
+        8 to "6", 9 to "#6", 10 to "7", 11 to "#7",
+    )
+
+    fun format(
+        chord: ParsedChord,
+        fromKey: MusicalKey,
+        toKey: MusicalKey,
+        capo: Int = 0,
+        notation: ChordNotationMode = ChordNotationMode.CHORDS,
+        accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
+    ): String {
+        return when (notation) {
+            ChordNotationMode.NASHVILLE_NUMBERS -> {
+                val table = if (fromKey.isMinor) minorScaleDegrees else majorScaleDegrees
+                val rootDegree = table[fromKey.root.semitonesTo(chord.root)] ?: "1"
+                val bassPart = chord.bass?.let { bass ->
+                    val bassDegree = table[fromKey.root.semitonesTo(bass)] ?: "1"
+                    "/$bassDegree"
+                } ?: ""
+                "$rootDegree${chord.quality}$bassPart"
+            }
+            ChordNotationMode.CHORDS -> {
+                val shift = fromKey.semitonesTo(toKey) - capo
+                val effectiveDisplayKey = toKey.transposed(bySemitones = -capo)
+                val preferFlats = when (accidentalPreference) {
+                    AccidentalPreference.FLATS -> true
+                    AccidentalPreference.SHARPS -> false
+                    AccidentalPreference.AUTO -> effectiveDisplayKey.shouldUseFlats
+                }
+                val newRoot = chord.root.transposed(shift).name(preferFlats = preferFlats)
+                val bassPart = chord.bass?.let { "/${it.transposed(shift).name(preferFlats = preferFlats)}" } ?: ""
+                "$newRoot${chord.quality}$bassPart"
+            }
+        }
+    }
+
+    fun formatToken(
+        rawChord: String,
+        fromKey: MusicalKey,
+        toKey: MusicalKey,
+        capo: Int = 0,
+        notation: ChordNotationMode = ChordNotationMode.CHORDS,
+        accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
+    ): String {
+        val parsed = ChordParser.parse(rawChord) ?: return rawChord
+        return format(parsed, fromKey, toKey, capo, notation, accidentalPreference)
+    }
+}
