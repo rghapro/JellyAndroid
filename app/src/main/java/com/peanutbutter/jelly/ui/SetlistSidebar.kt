@@ -106,18 +106,19 @@ fun SetlistSidebar(
     val cloudError by syncClient.cloudSync.lastError.collectAsState()
     val scope = rememberCoroutineScope()
 
+    val theme = uiState.settings.stageTheme
     val statusColor = when (uiState.connectionState) {
-        is JellyConnectionState.Connected -> Color(0xFF4CAF50)
-        is JellyConnectionState.Connecting -> Color(0xFFFF9800)
+        is JellyConnectionState.Connected -> JellyTheme.pbGreen
+        is JellyConnectionState.Connecting -> JellyTheme.pbAmber
         is JellyConnectionState.AuthRequired -> Color(0xFFFFEB3B)
-        is JellyConnectionState.Error -> Color(0xFFF44336)
+        is JellyConnectionState.Error -> JellyTheme.pbRed
         is JellyConnectionState.Disconnected -> Color.Gray
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surface)
+            .background(JellyTheme.sidebarBackground(theme))
             .padding(12.dp),
     ) {
         Text(
@@ -148,7 +149,7 @@ fun SetlistSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF29B6F6).copy(alpha = 0.2f))
+                    .background(JellyTheme.pbBlue.copy(alpha = 0.2f))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -158,7 +159,7 @@ fun SetlistSidebar(
                     "OK",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF29B6F6),
+                    color = JellyTheme.pbBlue,
                     modifier = Modifier.clickable { statusBanner = null },
                 )
             }

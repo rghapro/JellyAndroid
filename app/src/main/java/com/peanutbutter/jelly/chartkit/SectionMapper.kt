@@ -15,6 +15,8 @@ data class ArrangementSectionRef(
     val endTime: Double? = null,
     val trimStartFraction: Double? = null,
     val trimEndFraction: Double? = null,
+    val startBar: Int? = null,
+    val barCount: Int? = null,
 )
 
 @Serializable

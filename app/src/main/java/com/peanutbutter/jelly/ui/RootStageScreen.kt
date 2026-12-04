@@ -57,6 +57,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -64,7 +65,125 @@ import com.peanutbutter.jelly.sync.DiscoveredPeanutButterHost
 import com.peanutbutter.jelly.sync.JellyConnectionState
 import com.peanutbutter.jelly.sync.JellySyncClient
 import com.peanutbutter.jelly.sync.NsdHostBrowser
+import com.peanutbutter.jelly.sync.SectionProgressColorStyle
+import com.peanutbutter.jelly.sync.StageTheme
 import kotlinx.coroutines.launch
+
+object JellyTheme {
+    val pbBlue = Color(0xFF4099FF)
+    val pbAmber = Color(0xFFFF9800)
+    val pbAmberText = Color(0xFFFFB74D)
+    val pbGreen = Color(0xFF34C759)
+    val pbRed = Color(0xFFFA5966)
+    val pbGoldChordDark = Color(0xFFFCC747)
+    val pbGoldChordLight = Color(0xFFC26105)
+
+    fun stageBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF141518)
+        StageTheme.OLED_BLACK -> Color.Black
+        StageTheme.LIGHT -> Color(0xFFF2F3F6)
+    }
+
+    fun headerBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF1F2024)
+        StageTheme.OLED_BLACK -> Color(0xFF08090B)
+        StageTheme.LIGHT -> Color(0xFFFAFAFC)
+    }
+
+    fun roadmapBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF1A1B1F)
+        StageTheme.OLED_BLACK -> Color.Black
+        StageTheme.LIGHT -> Color(0xFFECEEF1)
+    }
+
+    fun sidebarBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF1B1C20)
+        StageTheme.OLED_BLACK -> Color.Black
+        StageTheme.LIGHT -> Color(0xFFEFF0F3)
+    }
+
+    fun cardBackground(theme: StageTheme, isActive: Boolean): Color = when (theme) {
+        StageTheme.STUDIO -> if (isActive) Color(0xFF22252C) else Color(0xFF1E2025)
+        StageTheme.OLED_BLACK -> if (isActive) Color(0xFF0F1218) else Color(0xFF08090B)
+        StageTheme.LIGHT -> if (isActive) Color.White else Color(0xFFF9FAFC)
+    }
+
+    fun cardHeaderBackground(theme: StageTheme, accent: Color, isActive: Boolean): Color = when (theme) {
+        StageTheme.STUDIO -> if (isActive) accent.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.045f)
+        StageTheme.OLED_BLACK -> if (isActive) accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.035f)
+        StageTheme.LIGHT -> if (isActive) accent.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.035f)
+    }
+
+    fun controlFill(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color.White.copy(alpha = 0.09f)
+        StageTheme.OLED_BLACK -> Color.White.copy(alpha = 0.08f)
+        StageTheme.LIGHT -> Color.Black.copy(alpha = 0.06f)
+    }
+
+    fun controlBorder(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color.White.copy(alpha = 0.14f)
+        StageTheme.OLED_BLACK -> Color.White.copy(alpha = 0.14f)
+        StageTheme.LIGHT -> Color.Black.copy(alpha = 0.12f)
+    }
+
+    fun readoutFill(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color.White.copy(alpha = 0.06f)
+        StageTheme.OLED_BLACK -> Color.White.copy(alpha = 0.05f)
+        StageTheme.LIGHT -> Color.Black.copy(alpha = 0.04f)
+    }
+
+    fun divider(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color.White.copy(alpha = 0.09f)
+        StageTheme.OLED_BLACK -> Color.White.copy(alpha = 0.10f)
+        StageTheme.LIGHT -> Color.Black.copy(alpha = 0.09f)
+    }
+
+    fun mutedText(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF9EA5B2)
+        StageTheme.OLED_BLACK -> Color(0xFF8C929D)
+        StageTheme.LIGHT -> Color(0xFF6B7280)
+    }
+
+    fun modalBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF1B1D22)
+        StageTheme.OLED_BLACK -> Color(0xFF0D0E12)
+        StageTheme.LIGHT -> Color(0xFFF2F3F6)
+    }
+
+    fun modalCardBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF262930)
+        StageTheme.OLED_BLACK -> Color(0xFF16181F)
+        StageTheme.LIGHT -> Color.White
+    }
+
+    fun modalHeaderBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF212329)
+        StageTheme.OLED_BLACK -> Color(0xFF12141A)
+        StageTheme.LIGHT -> Color(0xFFFAFAFC)
+    }
+
+    fun modalSidebarBackground(theme: StageTheme): Color = when (theme) {
+        StageTheme.STUDIO -> Color(0xFF17191E)
+        StageTheme.OLED_BLACK -> Color(0xFF090A0D)
+        StageTheme.LIGHT -> Color(0xFFEAECEF)
+    }
+
+    fun sectionProgressFillColor(
+        theme: StageTheme,
+        accent: Color,
+        style: SectionProgressColorStyle,
+        intensityPercent: Float,
+    ): Color {
+        val alpha = (intensityPercent / 100f).coerceIn(0f, 1f)
+        return when (style) {
+            SectionProgressColorStyle.NEUTRAL -> {
+                if (theme.isDark) Color.White.copy(alpha = alpha)
+                else Color(0xFF0F172A).copy(alpha = alpha)
+            }
+            SectionProgressColorStyle.SECTION_COLOR -> accent.copy(alpha = alpha)
+        }
+    }
+}
 
 @Composable
 fun RootStageScreen(
@@ -146,34 +265,64 @@ fun RootStageScreen(
         }
     }
 
-    val colorScheme = if (uiState.settings.darkStageTheme) {
-        darkColorScheme(
-            primary = Color(0xFF29B6F6),
+    val stageTheme = uiState.settings.stageTheme
+    val colorScheme = when (stageTheme) {
+        StageTheme.STUDIO -> darkColorScheme(
+            primary = JellyTheme.pbBlue,
             onPrimary = Color.Black,
-            secondary = Color(0xFF29B6F6),
+            secondary = JellyTheme.pbBlue,
             onSecondary = Color.Black,
-            secondaryContainer = Color(0xFF1A242E),
+            secondaryContainer = Color(0xFF1E2633),
+            onSecondaryContainer = Color.White,
+            background = JellyTheme.stageBackground(StageTheme.STUDIO),
+            onBackground = Color.White,
+            surface = JellyTheme.headerBackground(StageTheme.STUDIO),
+            onSurface = Color.White,
+            surfaceVariant = Color(0xFF262930),
+            onSurfaceVariant = JellyTheme.mutedText(StageTheme.STUDIO),
+            surfaceTint = Color.Transparent,
+            surfaceContainerLowest = Color(0xFF141518),
+            surfaceContainerLow = Color(0xFF1A1B1F),
+            surfaceContainer = Color(0xFF1F2024),
+            surfaceContainerHigh = Color(0xFF262930),
+            surfaceContainerHighest = Color(0xFF2E323A),
+            outline = Color(0xFF343842),
+            outlineVariant = Color(0xFF262930),
+        )
+        StageTheme.OLED_BLACK -> darkColorScheme(
+            primary = JellyTheme.pbBlue,
+            onPrimary = Color.Black,
+            secondary = JellyTheme.pbBlue,
+            onSecondary = Color.Black,
+            secondaryContainer = Color(0xFF161D28),
             onSecondaryContainer = Color.White,
             background = Color.Black,
             onBackground = Color.White,
-            surface = Color(0xFF0A0B0E),
+            surface = JellyTheme.headerBackground(StageTheme.OLED_BLACK),
             onSurface = Color.White,
-            surfaceVariant = Color(0xFF14161B),
-            onSurfaceVariant = Color(0xFFA0A7B4),
+            surfaceVariant = Color(0xFF16181F),
+            onSurfaceVariant = JellyTheme.mutedText(StageTheme.OLED_BLACK),
             surfaceTint = Color.Transparent,
             surfaceContainerLowest = Color.Black,
-            surfaceContainerLow = Color(0xFF0A0B0E),
-            surfaceContainer = Color(0xFF111318),
-            surfaceContainerHigh = Color(0xFF181B22),
-            surfaceContainerHighest = Color(0xFF20242C),
+            surfaceContainerLow = Color(0xFF08090B),
+            surfaceContainer = Color(0xFF0D0E12),
+            surfaceContainerHigh = Color(0xFF16181F),
+            surfaceContainerHighest = Color(0xFF1E212B),
             outline = Color(0xFF2C313A),
             outlineVariant = Color(0xFF1E222A),
         )
-    } else {
-        lightColorScheme(
-            background = Color(0xFFF7F7F7),
+        StageTheme.LIGHT -> lightColorScheme(
+            primary = Color(0xFF0284C7),
+            onPrimary = Color.White,
+            secondary = Color(0xFF0284C7),
+            onSecondary = Color.White,
+            background = JellyTheme.stageBackground(StageTheme.LIGHT),
+            onBackground = Color(0xFF0F172A),
             surface = Color.White,
-            primary = Color(0xFF0288D1),
+            onSurface = Color(0xFF0F172A),
+            surfaceVariant = Color(0xFFEAECEF),
+            onSurfaceVariant = JellyTheme.mutedText(StageTheme.LIGHT),
+            surfaceTint = Color.Transparent,
         )
     }
 
@@ -181,12 +330,16 @@ fun RootStageScreen(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val darkTheme = uiState.settings.darkStageTheme
+            val darkTheme = stageTheme.isDark
             val controller = WindowCompat.getInsetsController(window, view)
             controller.isAppearanceLightStatusBars = !darkTheme
             controller.isAppearanceLightNavigationBars = !darkTheme
             @Suppress("DEPRECATION")
-            window.navigationBarColor = if (darkTheme) android.graphics.Color.BLACK else android.graphics.Color.rgb(247, 247, 247)
+            window.navigationBarColor = when (stageTheme) {
+                StageTheme.STUDIO -> android.graphics.Color.rgb(20, 21, 24)
+                StageTheme.OLED_BLACK -> android.graphics.Color.BLACK
+                StageTheme.LIGHT -> android.graphics.Color.rgb(242, 243, 246)
+            }
         }
     }
 
@@ -404,9 +557,17 @@ private fun HostDiscoveryDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(host.name, fontWeight = FontWeight.SemiBold)
+                                    val addressText = when {
+                                        !host.resolvedHost.isNullOrBlank() && host.resolvedPort != null ->
+                                            "${host.resolvedHost}:${host.resolvedPort}"
+                                        !host.resolvedHost.isNullOrBlank() ->
+                                            host.resolvedHost
+                                        else -> "Resolving address..."
+                                    }
                                     Text(
-                                        "Protocol v${host.protocolVersion}",
+                                        text = addressText,
                                         style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                     )
                                 }

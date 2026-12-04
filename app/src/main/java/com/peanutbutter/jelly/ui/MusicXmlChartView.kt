@@ -6,11 +6,13 @@ import android.util.Base64
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -28,6 +30,7 @@ import kotlinx.serialization.json.Json
 fun MusicXmlChartView(
     syncClient: JellySyncClient,
     chartKey: String,
+    legacyFallbackSongId: String,
     musicXmlBytes: ByteArray,
     chart: SongChart,
     resolvedSections: List<ResolvedChartSection>,
@@ -36,12 +39,19 @@ fun MusicXmlChartView(
     zoomScale: Double,
     activeSectionId: String?,
     manualScrollSectionId: String?,
+    showAnnotations: Boolean,
+    isEditingInk: Boolean,
+    isEraserMode: Boolean = false,
+    penColorArgb: Long = 0xFFFFB300L,
+    undoNonce: Int = 0,
+    clearNonce: Int = 0,
     onClearManualScroll: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val clock by syncClient.transportClock.collectAsState()
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isPageReady by remember { mutableStateOf(false) }
+    var webScrollY by remember { mutableIntStateOf(0) }
 
     val stateHolder = remember {
         object {
@@ -75,43 +85,63 @@ fun MusicXmlChartView(
         }
     }
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { context ->
-            WebView(context).apply {
-                setBackgroundColor(if (darkTheme) Color.BLACK else Color.rgb(247, 247, 247))
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    allowFileAccess = true
-                    @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                }
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        isPageReady = true
-                        val scripts = stateHolder.pendingScripts.toList()
-                        stateHolder.pendingScripts.clear()
-                        for (s in scripts) {
-                            view?.evaluateJavascript(s, null)
+    Box(modifier = modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    setBackgroundColor(if (darkTheme) Color.BLACK else Color.rgb(247, 247, 247))
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        allowFileAccess = true
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = true
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
+                    setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                        webScrollY = scrollY
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isPageReady = true
+                            val scripts = stateHolder.pendingScripts.toList()
+                            stateHolder.pendingScripts.clear()
+                            for (s in scripts) {
+                                view?.evaluateJavascript(s, null)
+                            }
                         }
                     }
+                    loadDataWithBaseURL(
+                        "file:///android_asset/",
+                        OSMD_HTML_TEMPLATE,
+                        "text/html",
+                        "utf-8",
+                        null,
+                    )
+                    webViewRef = this
                 }
-                loadDataWithBaseURL(
-                    "file:///android_asset/",
-                    OSMD_HTML_TEMPLATE,
-                    "text/html",
-                    "utf-8",
-                    null,
-                )
-                webViewRef = this
-            }
-        },
-        update = { wv ->
-            wv.setBackgroundColor(if (darkTheme) Color.BLACK else Color.rgb(247, 247, 247))
-        },
-    )
+            },
+            update = { wv ->
+                wv.setBackgroundColor(if (darkTheme) Color.BLACK else Color.rgb(247, 247, 247))
+            },
+        )
+
+        if (showAnnotations) {
+            InkAnnotationCanvas(
+                syncClient = syncClient,
+                drawingKey = chartKey,
+                legacyFallbackSongId = legacyFallbackSongId,
+                isEditing = isEditingInk,
+                isEraserMode = isEraserMode,
+                penColorArgb = penColorArgb,
+                undoNonce = undoNonce,
+                clearNonce = clearNonce,
+                scrollOffsetY = webScrollY.toFloat(),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
 
     LaunchedEffect(chartKey, chart.revisionHash, musicXmlBytes.size, transposeSemitones, darkTheme, zoomScale) {
         val hiddenJson = Json.encodeToString(chart.hiddenPartIds)

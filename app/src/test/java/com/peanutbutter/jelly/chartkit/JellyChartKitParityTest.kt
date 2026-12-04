@@ -48,6 +48,74 @@ class JellyChartKitParityTest {
     }
 
     @Test
+    fun nashvilleFormattedChordParts() {
+        val keyG = MusicalKey.parse("G")!!
+
+        val d7 = ChordFormatter.formatTokenParts("D7", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals(FormattedChord(root = "5", quality = "7", bass = null, isNashville = true), d7)
+        assertEquals("", d7?.nashvilleBaselineQuality)
+        assertEquals("7", d7?.nashvilleSuperscriptQuality)
+
+        val d7Slash = ChordFormatter.formatTokenParts("D7/F#", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals(FormattedChord(root = "5", quality = "7", bass = "7", isNashville = true), d7Slash)
+        assertEquals("", d7Slash?.nashvilleBaselineQuality)
+        assertEquals("7", d7Slash?.nashvilleSuperscriptQuality)
+
+        val c2 = ChordFormatter.formatTokenParts("C2", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals("4", c2?.root)
+        assertEquals("", c2?.nashvilleBaselineQuality)
+        assertEquals("2", c2?.nashvilleSuperscriptQuality)
+
+        val em = ChordFormatter.formatTokenParts("Em", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals("6", em?.root)
+        assertEquals("m", em?.nashvilleBaselineQuality)
+        assertEquals("", em?.nashvilleSuperscriptQuality)
+
+        val em7 = ChordFormatter.formatTokenParts("Em7", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals("6", em7?.root)
+        assertEquals("m", em7?.nashvilleBaselineQuality)
+        assertEquals("7", em7?.nashvilleSuperscriptQuality)
+
+        val gmaj7 = ChordFormatter.formatTokenParts("Gmaj7", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals("1", gmaj7?.root)
+        assertEquals("", gmaj7?.nashvilleBaselineQuality)
+        assertEquals("maj7", gmaj7?.nashvilleSuperscriptQuality)
+
+        val dsus4 = ChordFormatter.formatTokenParts("Dsus4", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.NASHVILLE_NUMBERS)
+        assertEquals("5", dsus4?.root)
+        assertEquals("", dsus4?.nashvilleBaselineQuality)
+        assertEquals("sus4", dsus4?.nashvilleSuperscriptQuality)
+
+        val d7Chords = ChordFormatter.formatTokenParts("D7", fromKey = keyG, toKey = keyG, notation = ChordNotationMode.CHORDS)
+        assertEquals(FormattedChord(root = "D", quality = "7", bass = null, isNashville = false), d7Chords)
+        assertEquals("", d7Chords?.nashvilleSuperscriptQuality)
+    }
+
+    @Test
+    fun arrangementSectionRefStartBarAndBarCountRoundTrip() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val sec = ArrangementSectionRef(
+            id = "11111111-1111-1111-1111-111111111111",
+            name = "Chorus",
+            startTime = 16.0,
+            endTime = 32.0,
+            startBar = 9,
+            barCount = 8,
+        )
+        val encoded = json.encodeToString(ArrangementSectionRef.serializer(), sec)
+        val decoded = json.decodeFromString(ArrangementSectionRef.serializer(), encoded)
+        assertEquals(9, decoded.startBar)
+        assertEquals(8, decoded.barCount)
+
+        val legacy = json.decodeFromString(
+            ArrangementSectionRef.serializer(),
+            """{"id":"11111111-1111-1111-1111-111111111111","name":"Chorus","abbreviation":"C"}"""
+        )
+        assertNull(legacy.startBar)
+        assertNull(legacy.barCount)
+    }
+
+    @Test
     fun notePitchTranspositionWrapsAcrossOctaves() {
         assertEquals("C", NotePitch.G.transposed(5).name(false))
         assertEquals("B", NotePitch.C.transposed(-1).name(false))

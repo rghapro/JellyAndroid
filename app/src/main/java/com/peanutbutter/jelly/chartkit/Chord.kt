@@ -84,6 +84,34 @@ object ChordParser {
     }
 }
 
+data class FormattedChord(
+    val root: String,
+    val quality: String = "",
+    val bass: String? = null,
+    val isNashville: Boolean = false,
+) {
+    val nashvilleBaselineQuality: String
+        get() {
+            if (!isNashville) return quality
+            if (quality == "m") return "m"
+            val lower = quality.lowercase()
+            if (quality.startsWith("m") && !lower.startsWith("maj") && !lower.startsWith("min")) {
+                return "m"
+            }
+            return ""
+        }
+
+    val nashvilleSuperscriptQuality: String
+        get() {
+            if (!isNashville) return ""
+            val base = nashvilleBaselineQuality
+            return quality.drop(base.length)
+        }
+
+    val plainText: String
+        get() = "$root$quality${bass?.let { "/$it" } ?: ""}"
+}
+
 object ChordFormatter {
     private val majorScaleDegrees = mapOf(
         0 to "1", 1 to "b2", 2 to "2", 3 to "b3",
@@ -97,23 +125,27 @@ object ChordFormatter {
         8 to "6", 9 to "#6", 10 to "7", 11 to "#7",
     )
 
-    fun format(
+    fun formatParts(
         chord: ParsedChord,
         fromKey: MusicalKey,
         toKey: MusicalKey,
         capo: Int = 0,
         notation: ChordNotationMode = ChordNotationMode.CHORDS,
         accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
-    ): String {
+    ): FormattedChord {
         return when (notation) {
             ChordNotationMode.NASHVILLE_NUMBERS -> {
                 val table = if (fromKey.isMinor) minorScaleDegrees else majorScaleDegrees
                 val rootDegree = table[fromKey.root.semitonesTo(chord.root)] ?: "1"
-                val bassPart = chord.bass?.let { bass ->
-                    val bassDegree = table[fromKey.root.semitonesTo(bass)] ?: "1"
-                    "/$bassDegree"
-                } ?: ""
-                "$rootDegree${chord.quality}$bassPart"
+                val bassDegree = chord.bass?.let { bass ->
+                    table[fromKey.root.semitonesTo(bass)] ?: "1"
+                }
+                FormattedChord(
+                    root = rootDegree,
+                    quality = chord.quality,
+                    bass = bassDegree,
+                    isNashville = true,
+                )
             }
             ChordNotationMode.CHORDS -> {
                 val shift = fromKey.semitonesTo(toKey) - capo
@@ -124,11 +156,37 @@ object ChordFormatter {
                     AccidentalPreference.AUTO -> effectiveDisplayKey.shouldUseFlats
                 }
                 val newRoot = chord.root.transposed(shift).name(preferFlats = preferFlats)
-                val bassPart = chord.bass?.let { "/${it.transposed(shift).name(preferFlats = preferFlats)}" } ?: ""
-                "$newRoot${chord.quality}$bassPart"
+                val newBass = chord.bass?.let { it.transposed(shift).name(preferFlats = preferFlats) }
+                FormattedChord(
+                    root = newRoot,
+                    quality = chord.quality,
+                    bass = newBass,
+                    isNashville = false,
+                )
             }
         }
     }
+
+    fun formatTokenParts(
+        rawChord: String,
+        fromKey: MusicalKey,
+        toKey: MusicalKey,
+        capo: Int = 0,
+        notation: ChordNotationMode = ChordNotationMode.CHORDS,
+        accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
+    ): FormattedChord? {
+        val parsed = ChordParser.parse(rawChord) ?: return null
+        return formatParts(parsed, fromKey, toKey, capo, notation, accidentalPreference)
+    }
+
+    fun format(
+        chord: ParsedChord,
+        fromKey: MusicalKey,
+        toKey: MusicalKey,
+        capo: Int = 0,
+        notation: ChordNotationMode = ChordNotationMode.CHORDS,
+        accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
+    ): String = formatParts(chord, fromKey, toKey, capo, notation, accidentalPreference).plainText
 
     fun formatToken(
         rawChord: String,

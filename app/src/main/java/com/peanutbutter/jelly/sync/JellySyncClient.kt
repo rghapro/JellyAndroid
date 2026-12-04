@@ -71,6 +71,49 @@ data class TransportClockState(
     val sectionTotalBars: Int = 0,
 )
 
+class SectionProgressClock {
+    var activeSectionStartTime: Double? = null
+    var activeSectionDuration: Double? = null
+    var songTimeAnchor: Double = 0.0
+    var songTimeAnchorNanos: Long = 0L
+    var playbackRate: Double = 1.0
+    var bpm: Double = 120.0
+    var timeSignatureNumerator: Int = 4
+    var timeSignatureDenominator: Int = 4
+    var lastBeatNanos: Long = 0L
+
+    fun currentEstimatedSongTime(nowNanos: Long): Double {
+        if (songTimeAnchorNanos == 0L) return songTimeAnchor
+        val elapsedSec = ((nowNanos - songTimeAnchorNanos).coerceAtLeast(0L)) / 1_000_000_000.0
+        return songTimeAnchor + elapsedSec * playbackRate
+    }
+
+    fun syncTransportTime(hostTime: Double, nowNanos: Long) {
+        if (songTimeAnchorNanos == 0L) {
+            songTimeAnchor = hostTime
+            songTimeAnchorNanos = nowNanos
+            playbackRate = 1.0
+            return
+        }
+        val currentEstimate = currentEstimatedSongTime(nowNanos)
+        val drift = hostTime - currentEstimate
+        if (abs(drift) > 0.40) {
+            songTimeAnchor = hostTime
+            songTimeAnchorNanos = nowNanos
+            playbackRate = 1.0
+        } else {
+            songTimeAnchor = currentEstimate
+            songTimeAnchorNanos = nowNanos
+            playbackRate = if (abs(drift) < 0.06) 1.0 else (1.0 + drift * 0.5).coerceIn(0.90, 1.10)
+        }
+    }
+
+    fun resetTimeAnchor() {
+        songTimeAnchorNanos = 0L
+        playbackRate = 1.0
+    }
+}
+
 sealed class StageSource {
     data object Live : StageSource()
     data class LocalSet(val id: String) : StageSource()
@@ -141,11 +184,19 @@ class JellySyncClient(
         .pingInterval(15, TimeUnit.SECONDS)
         .build()
 
+    private val wsHttpClient = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
     private val _uiState = MutableStateFlow(JellyUiState(settings = store.loadSettings()))
     val uiState: StateFlow<JellyUiState> = _uiState.asStateFlow()
 
     private val _transportClock = MutableStateFlow(TransportClockState())
     val transportClock: StateFlow<TransportClockState> = _transportClock.asStateFlow()
+
+    val progressClock = SectionProgressClock()
 
     private var webSocket: WebSocket? = null
     private var reconnectJob: Job? = null
@@ -342,9 +393,14 @@ class JellySyncClient(
             predictiveNextSongId == null &&
             state.viewedSongIndex != state.liveSongIndex
 
-    fun updateSettings(transform: (MusicianViewSettings) -> MusicianViewSettings) {
+    fun updateSettings(
+        persist: Boolean = true,
+        transform: (MusicianViewSettings) -> MusicianViewSettings,
+    ) {
         val updated = transform(_uiState.value.settings)
-        store.saveSettings(updated)
+        if (persist) {
+            store.saveSettings(updated)
+        }
         _uiState.value = _uiState.value.copy(settings = updated)
         syncViewedSongToLiveIfNeeded()
     }
@@ -785,7 +841,7 @@ class JellySyncClient(
     private fun openWebSocket(host: String, port: Int, passcode: String?) {
         _uiState.value = _uiState.value.copy(connectionState = JellyConnectionState.Connecting(targetDisplayName))
         val request = Request.Builder().url("ws://$host:$port/ws").build()
-        val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        val socket = wsHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val hello = ChartClientHello(
                     role = ChartClientRole.CHARTS,
@@ -951,7 +1007,9 @@ class JellySyncClient(
                         liveTimeSignature = "${event.timeSignatureNumerator}/${event.timeSignatureDenominator}",
                     )
                     clockAnchor?.takeIf { it.songId == event.songId }?.let { existing ->
+                        val elapsedSec = ((System.nanoTime() - existing.receivedAtNanos).coerceAtLeast(0L)) / 1_000_000_000.0
                         clockAnchor = existing.copy(
+                            currentTime = existing.currentTime + elapsedSec,
                             bar = _transportClock.value.bar,
                             beat = _transportClock.value.beat,
                             bpm = if (event.bpm > 20.0) event.bpm else existing.bpm,
@@ -960,6 +1018,7 @@ class JellySyncClient(
                             receivedAtNanos = System.nanoTime(),
                         )
                     }
+                    updateSectionBarProgress()
                 }
             }
             is ChartSyncEvent.DirectionalCueFired -> {
@@ -990,14 +1049,23 @@ class JellySyncClient(
                     stopLocalClock()
                     return
                 }
+                val prevBar = _transportClock.value.bar
+                val prevBeat = _transportClock.value.beat
                 _transportClock.value = _transportClock.value.copy(
                     isPlaying = event.isPlaying,
                     bar = event.bar,
                     beat = event.beat,
                 )
-                updateSectionBarProgress()
                 if (event.isPlaying) {
                     val effectiveBPM = if (state.liveBPM > 20.0) state.liveBPM else (state.currentViewedSong?.bpm ?: 120.0)
+                    val nowNanos = System.nanoTime()
+                    progressClock.syncTransportTime(event.currentTime, nowNanos)
+                    progressClock.bpm = effectiveBPM
+                    progressClock.timeSignatureNumerator = liveTimeSignatureNumerator.coerceAtLeast(1)
+                    progressClock.timeSignatureDenominator = liveTimeSignatureDenominator.coerceAtLeast(1)
+                    if (event.bar > prevBar || (event.bar == prevBar && event.beat > prevBeat) || progressClock.lastBeatNanos == 0L) {
+                        progressClock.lastBeatNanos = nowNanos
+                    }
                     clockAnchor = ClockAnchor(
                         songId = event.songId,
                         currentTime = event.currentTime,
@@ -1006,8 +1074,9 @@ class JellySyncClient(
                         bpm = effectiveBPM,
                         timeSigNumerator = liveTimeSignatureNumerator,
                         timeSigDenominator = liveTimeSignatureDenominator,
-                        receivedAtNanos = System.nanoTime(),
+                        receivedAtNanos = nowNanos,
                     )
+                    updateSectionBarProgress()
                     startLocalClock()
                 } else {
                     stopLocalClock()
@@ -1122,6 +1191,7 @@ class JellySyncClient(
             )
             syncViewedSongToLiveIfNeeded()
             applySongMetadataDefaults()
+            updateSectionBarProgress()
 
             for (song in decoded.songs) {
                 ensureChartLoaded(song.songId, song.chartRevisionHash, song.hasPdf)
@@ -1374,6 +1444,9 @@ class JellySyncClient(
         clockJob?.cancel()
         clockJob = null
         clockAnchor = null
+        progressClock.resetTimeAnchor()
+        progressClock.activeSectionStartTime = null
+        progressClock.activeSectionDuration = null
         val cur = _transportClock.value
         if (cur.sectionBar != 0 || cur.sectionTotalBars != 0) {
             _transportClock.value = cur.copy(sectionBar = 0, sectionTotalBars = 0)
@@ -1386,25 +1459,63 @@ class JellySyncClient(
         val song = state.currentViewedSong
         val secId = state.activeSectionId
         val sec = if (secId != null) song?.sections?.firstOrNull { it.id == secId } else null
-        val start = sec?.startTime
-        val end = sec?.endTime
 
-        if (!curClock.isPlaying || !state.isFollowingLive || song == null || start == null || end == null || end <= start) {
+        if (!curClock.isPlaying || !state.isFollowingLive || state.stageSource != StageSource.Live || song == null || sec == null) {
+            progressClock.activeSectionStartTime = null
+            progressClock.activeSectionDuration = null
             if (curClock.sectionBar != 0 || curClock.sectionTotalBars != 0) {
                 _transportClock.value = curClock.copy(sectionBar = 0, sectionTotalBars = 0)
             }
             return
         }
 
-        val bpm = if (state.liveBPM > 20.0) state.liveBPM else if (song.bpm > 20.0) song.bpm else 120.0
-        val tsNum = liveTimeSignatureNumerator.coerceAtLeast(1)
-        val tsDen = liveTimeSignatureDenominator.coerceAtLeast(1)
-        val barSec = (60.0 / bpm) * (4.0 / tsDen.toDouble()) * tsNum.toDouble()
-        if (barSec <= 0.0) return
+        val startBar = sec.startBar
+        val barCount = sec.barCount
+        val start = sec.startTime
+        val end = sec.endTime
 
-        val sectionStartBar = (start / barSec).roundToInt() + 1
-        val totalBars = maxOf(1, ((end - start) / barSec).roundToInt())
-        val currentSecBar = (curClock.bar - sectionStartBar + 1).coerceIn(1, totalBars)
+        if (start != null && end != null && end > start) {
+            progressClock.activeSectionStartTime = start
+            progressClock.activeSectionDuration = end - start
+        } else {
+            progressClock.activeSectionStartTime = null
+            progressClock.activeSectionDuration = null
+        }
+
+        val totalBars: Int
+        val currentSecBar: Int
+
+        if (startBar != null && barCount != null && startBar > 0 && barCount > 0) {
+            // Exact beat-grid bar coordinates from host (tempo-change & time-signature aware).
+            totalBars = maxOf(1, barCount)
+            currentSecBar = (curClock.bar - startBar + 1).coerceIn(1, totalBars)
+        } else if (start != null && end != null && end > start) {
+            // Fallback for hosts that don't yet send startBar/barCount:
+            // Use time elapsed within THIS section (immune to earlier tempo/time-sig changes).
+            val bpm = if (state.liveBPM > 20.0) state.liveBPM else if (song.bpm > 20.0) song.bpm else 120.0
+            val tsNum = liveTimeSignatureNumerator.coerceAtLeast(1)
+            val tsDen = liveTimeSignatureDenominator.coerceAtLeast(1)
+            val barSec = (60.0 / bpm) * (4.0 / tsDen.toDouble()) * tsNum.toDouble()
+            if (barSec <= 0.0) return
+
+            totalBars = maxOf(1, ((end - start) / barSec).roundToInt())
+            val anchor = clockAnchor
+            if (anchor != null && anchor.songId == song.songId) {
+                val elapsedSec = ((System.nanoTime() - anchor.receivedAtNanos).coerceAtLeast(0L)) / 1_000_000_000.0
+                val estimatedTime = anchor.currentTime + elapsedSec
+                val elapsedInSection = (estimatedTime - start).coerceAtLeast(0.0)
+                currentSecBar = (kotlin.math.floor((elapsedInSection + 0.08) / barSec).toInt() + 1).coerceIn(1, totalBars)
+            } else {
+                val sectionStartBar = (start / barSec).roundToInt() + 1
+                currentSecBar = (curClock.bar - sectionStartBar + 1).coerceIn(1, totalBars)
+            }
+        } else {
+            if (curClock.sectionBar != 0 || curClock.sectionTotalBars != 0) {
+                _transportClock.value = curClock.copy(sectionBar = 0, sectionTotalBars = 0)
+            }
+            return
+        }
+
         if (curClock.sectionBar != currentSecBar || curClock.sectionTotalBars != totalBars) {
             _transportClock.value = curClock.copy(sectionBar = currentSecBar, sectionTotalBars = totalBars)
         }
@@ -1477,6 +1588,7 @@ class JellySyncClient(
                 val newBeat = (totalZeroBasedBeat % anchor.timeSigNumerator) + 1
                 val curClock = _transportClock.value
                 if (curClock.bar != newBar || curClock.beat != newBeat) {
+                    progressClock.lastBeatNanos = System.nanoTime()
                     _transportClock.value = curClock.copy(bar = newBar, beat = newBeat)
                 }
             }

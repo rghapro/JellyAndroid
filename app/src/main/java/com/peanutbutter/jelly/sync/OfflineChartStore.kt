@@ -12,6 +12,21 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 @Serializable
+enum class StageTheme(val displayName: String) {
+    STUDIO("Dark"),
+    OLED_BLACK("Black"),
+    LIGHT("Light");
+
+    val isDark: Boolean get() = this != LIGHT
+}
+
+@Serializable
+enum class SectionProgressColorStyle(val displayName: String) {
+    NEUTRAL("Neutral"),
+    SECTION_COLOR("Section Color");
+}
+
+@Serializable
 data class MusicianViewSettings(
     val capo: Int = 0,
     val notationMode: ChordNotationMode = ChordNotationMode.CHORDS,
@@ -20,6 +35,7 @@ data class MusicianViewSettings(
     val fontSizeSp: Float = 18f,
     val twoColumnLayout: Boolean = false,
     val darkStageTheme: Boolean = true,
+    val stageTheme: StageTheme = StageTheme.STUDIO,
     val showAnnotations: Boolean = true,
     val skipSongsWithoutCharts: Boolean = true,
     val locallySkippedSongIds: Set<String> = emptySet(),
@@ -27,7 +43,58 @@ data class MusicianViewSettings(
     val autoSaveSyncedChartsToLibrary: Boolean = true,
     val preferredPartName: String? = null,
     val columnOverridesBySongId: Map<String, Map<String, Int>> = emptyMap(),
-)
+    val notationModeOverridesBySongId: Map<String, ChordNotationMode> = emptyMap(),
+    val capoBySongId: Map<String, Int> = emptyMap(),
+    val invertedPdfSongIds: Set<String> = emptySet(),
+    val showSectionProgressFill: Boolean = true,
+    val sectionProgressFillIntensity: Float = 8f,
+    val sectionProgressColorStyle: SectionProgressColorStyle = SectionProgressColorStyle.NEUTRAL,
+    val showBarBeatPill: Boolean = true,
+    val showSectionBarPill: Boolean = true,
+) {
+    fun effectiveNotationMode(songId: String?): ChordNotationMode {
+        if (songId == null) return notationMode
+        return notationModeOverridesBySongId[songId] ?: notationMode
+    }
+
+    fun withSongNotationMode(songId: String, mode: ChordNotationMode): MusicianViewSettings {
+        val nextOverrides = if (mode == notationMode) {
+            notationModeOverridesBySongId - songId
+        } else {
+            notationModeOverridesBySongId + (songId to mode)
+        }
+        return copy(notationModeOverridesBySongId = nextOverrides)
+    }
+
+    fun effectiveCapo(songId: String?): Int {
+        if (songId == null) return 0
+        return (capoBySongId[songId] ?: 0).coerceIn(0, 7)
+    }
+
+    fun withSongCapo(songId: String, fret: Int): MusicianViewSettings {
+        val clamped = fret.coerceIn(0, 7)
+        val nextMap = if (clamped == 0) {
+            capoBySongId - songId
+        } else {
+            capoBySongId + (songId to clamped)
+        }
+        return copy(capoBySongId = nextMap)
+    }
+
+    fun isPdfInverted(songId: String?): Boolean {
+        if (songId == null) return false
+        return invertedPdfSongIds.contains(songId)
+    }
+
+    fun withPdfInverted(songId: String, inverted: Boolean): MusicianViewSettings {
+        val next = if (inverted) invertedPdfSongIds + songId else invertedPdfSongIds - songId
+        return copy(invertedPdfSongIds = next)
+    }
+
+    fun withStageTheme(theme: StageTheme): MusicianViewSettings {
+        return copy(stageTheme = theme, darkStageTheme = theme.isDark)
+    }
+}
 
 @Serializable
 data class InkStroke(
@@ -56,7 +123,17 @@ class OfflineChartStore(context: Context) {
     fun loadSettings(): MusicianViewSettings {
         val raw = prefs.getString("musician_settings", null) ?: return MusicianViewSettings()
         return try {
-            json.decodeFromString<MusicianViewSettings>(raw)
+            val decoded = json.decodeFromString<MusicianViewSettings>(raw)
+            val reconciledTheme = if (raw.contains("\"stageTheme\"")) {
+                decoded.stageTheme
+            } else {
+                if (decoded.darkStageTheme) StageTheme.STUDIO else StageTheme.LIGHT
+            }
+            decoded.copy(
+                stageTheme = reconciledTheme,
+                darkStageTheme = reconciledTheme.isDark,
+                sectionProgressFillIntensity = decoded.sectionProgressFillIntensity.coerceIn(2f, 25f),
+            )
         } catch (_: Exception) {
             MusicianViewSettings()
         }
