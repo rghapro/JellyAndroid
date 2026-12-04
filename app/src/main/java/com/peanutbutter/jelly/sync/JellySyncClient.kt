@@ -170,6 +170,7 @@ class JellySyncClient(
     private val store = OfflineChartStore(appContext)
     val libraryStore = LibraryStore(appContext)
     val cloudSync = CloudFolderSyncManager(appContext)
+    val updateManager = AppUpdateManager(appContext)
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private var lowLatencyWifiLock: WifiManager.WifiLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)

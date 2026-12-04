@@ -30,6 +30,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.peanutbutter.jelly.sync.AppUpdateState
 import com.peanutbutter.jelly.sync.DiscoveredPeanutButterHost
 import com.peanutbutter.jelly.sync.JellyConnectionState
 import com.peanutbutter.jelly.sync.JellySyncClient
@@ -214,7 +216,11 @@ fun RootStageScreen(
         if (syncClient.cloudSync.isLinked.value) {
             syncClient.cloudSync.syncNow()
         }
+        syncClient.updateManager.checkForUpdates(silent = true)
     }
+
+    var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
+    val updateState by syncClient.updateManager.state.collectAsState()
 
     LaunchedEffect(incomingImportUri) {
         val uri = incomingImportUri ?: return@LaunchedEffect
@@ -435,6 +441,77 @@ fun RootStageScreen(
                 },
                 title = { Text("Import Failed") },
                 text = { Text(msg) },
+            )
+        }
+
+        val activeUpdateRelease = when (val st = updateState) {
+            is AppUpdateState.Available -> st.release
+            is AppUpdateState.Downloading -> st.release
+            is AppUpdateState.ReadyToInstall -> st.release
+            else -> null
+        }
+        if (activeUpdateRelease != null && dismissedUpdateTag != activeUpdateRelease.tagName) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (updateState !is AppUpdateState.Downloading) {
+                        dismissedUpdateTag = activeUpdateRelease.tagName
+                    }
+                },
+                title = { Text("Update Available (${activeUpdateRelease.tagName})") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (activeUpdateRelease.notes.isNotBlank()) {
+                            Text(
+                                text = activeUpdateRelease.notes,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        when (val st = updateState) {
+                            is AppUpdateState.Downloading -> {
+                                Text("Downloading update...", style = MaterialTheme.typography.labelMedium)
+                                LinearProgressIndicator(
+                                    progress = { st.progress },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            is AppUpdateState.ReadyToInstall -> {
+                                Text(
+                                    text = "Download complete. Tap Install Update to finish.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = JellyTheme.pbBlue,
+                                )
+                            }
+                            else -> Unit
+                        }
+                    }
+                },
+                confirmButton = {
+                    when (val st = updateState) {
+                        is AppUpdateState.Available -> {
+                            Button(onClick = { syncClient.updateManager.downloadAndInstall(context, st.release) }) {
+                                Text("Update Now")
+                            }
+                        }
+                        is AppUpdateState.ReadyToInstall -> {
+                            Button(onClick = { syncClient.updateManager.launchInstaller(context, st.apkFile) }) {
+                                Text("Install Update")
+                            }
+                        }
+                        is AppUpdateState.Downloading -> {
+                            Button(onClick = {}, enabled = false) {
+                                Text("Downloading...")
+                            }
+                        }
+                        else -> Unit
+                    }
+                },
+                dismissButton = {
+                    if (updateState !is AppUpdateState.Downloading) {
+                        TextButton(onClick = { dismissedUpdateTag = activeUpdateRelease.tagName }) {
+                            Text("Later")
+                        }
+                    }
+                },
             )
         }
     }

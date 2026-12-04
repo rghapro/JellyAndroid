@@ -78,6 +78,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -144,6 +145,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.pm.PackageInfoCompat
 import com.peanutbutter.jelly.chartkit.AccidentalPreference
 import com.peanutbutter.jelly.chartkit.ChartDisplayMode
 import com.peanutbutter.jelly.chartkit.ChartInstrumentRole
@@ -159,6 +161,7 @@ import com.peanutbutter.jelly.chartkit.MusicalKey
 import com.peanutbutter.jelly.chartkit.ResolvedChartSection
 import com.peanutbutter.jelly.chartkit.SectionMapper
 import com.peanutbutter.jelly.chartkit.SongChart
+import com.peanutbutter.jelly.sync.AppUpdateState
 import com.peanutbutter.jelly.sync.InkPoint
 import com.peanutbutter.jelly.sync.InkStroke
 import com.peanutbutter.jelly.sync.JellySyncClient
@@ -2635,6 +2638,7 @@ private fun FullSettingsDialog(
                             theme = theme,
                         )
                         JellySettingsTab.STORAGE_AND_ABOUT -> StorageAndAboutTab(
+                            syncClient = syncClient,
                             theme = theme,
                             onRequestClearCache = onRequestClearCache,
                         )
@@ -3002,6 +3006,7 @@ private fun LiveSyncAndPartsTab(
 
 @Composable
 private fun StorageAndAboutTab(
+    syncClient: JellySyncClient,
     theme: StageTheme,
     onRequestClearCache: () -> Unit,
 ) {
@@ -3010,6 +3015,8 @@ private fun StorageAndAboutTab(
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
     }
     val versionName = packageInfo?.versionName ?: "1.0.0"
+    val versionCode = packageInfo?.let { PackageInfoCompat.getLongVersionCode(it).toInt() } ?: 1
+    val updateState by syncClient.updateManager.state.collectAsState()
 
     SettingsCard(title = "Offline Cache", theme = theme) {
         Text(
@@ -3032,11 +3039,51 @@ private fun StorageAndAboutTab(
         ) {
             Text("Jelly Charts", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                text = "v$versionName",
+                text = "v$versionName ($versionCode)",
                 fontSize = 13.sp,
                 fontFamily = FontFamily.Monospace,
                 color = JellyTheme.mutedText(theme),
             )
+        }
+
+        when (val st = updateState) {
+            is AppUpdateState.Checking -> {
+                Text("Checking GitHub Releases...", fontSize = 12.sp, color = JellyTheme.mutedText(theme))
+            }
+            is AppUpdateState.UpToDate -> {
+                Text("You're up to date.", fontSize = 12.sp, color = JellyTheme.pbGreen)
+            }
+            is AppUpdateState.Available -> {
+                Text("Update available: ${st.release.tagName}", fontSize = 12.sp, color = JellyTheme.pbBlue, fontWeight = FontWeight.SemiBold)
+                Button(onClick = { syncClient.updateManager.downloadAndInstall(context, st.release) }) {
+                    Text("Update Now (${st.release.tagName})")
+                }
+            }
+            is AppUpdateState.Downloading -> {
+                Text("Downloading ${st.release.tagName}...", fontSize = 12.sp, color = JellyTheme.pbBlue)
+                LinearProgressIndicator(progress = { st.progress }, modifier = Modifier.fillMaxWidth())
+            }
+            is AppUpdateState.ReadyToInstall -> {
+                Button(onClick = { syncClient.updateManager.launchInstaller(context, st.apkFile) }) {
+                    Text("Install ${st.release.tagName}")
+                }
+            }
+            is AppUpdateState.Error -> {
+                Text(st.message, fontSize = 12.sp, color = JellyTheme.pbRed)
+                OutlinedButton(onClick = { syncClient.updateManager.checkForUpdates(silent = false) }) {
+                    Text("Check for Updates")
+                }
+            }
+            AppUpdateState.Idle -> {
+                OutlinedButton(onClick = { syncClient.updateManager.checkForUpdates(silent = false) }) {
+                    Text("Check for Updates")
+                }
+            }
+        }
+        if (updateState is AppUpdateState.UpToDate) {
+            OutlinedButton(onClick = { syncClient.updateManager.checkForUpdates(silent = false) }) {
+                Text("Check Again")
+            }
         }
     }
 }
