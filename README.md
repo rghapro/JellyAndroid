@@ -1,4 +1,8 @@
-# Jelly for Android
+<p align="center">
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="Jelly for Android App Icon" width="128" height="128" />
+</p>
+
+<h1 align="center">Jelly for Android</h1>
 
 **Jelly for Android** is the native Kotlin + Jetpack Compose chord chart and sheet music companion app for **PeanutButter** (macOS multitrack workstation), implementing the `JellySync v1` protocol at full feature parity with [Jelly for iPad](https://github.com/rghapro/Jelly).
 

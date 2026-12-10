@@ -27,6 +27,12 @@ enum class SectionProgressColorStyle(val displayName: String) {
 }
 
 @Serializable
+enum class PdfScrollDirection(val displayName: String) {
+    VERTICAL("Up / Down"),
+    HORIZONTAL("Left / Right");
+}
+
+@Serializable
 data class MusicianViewSettings(
     val capo: Int = 0,
     val notationMode: ChordNotationMode = ChordNotationMode.CHORDS,
@@ -34,6 +40,7 @@ data class MusicianViewSettings(
     val accidentalPreference: AccidentalPreference = AccidentalPreference.AUTO,
     val fontSizeSp: Float = 18f,
     val twoColumnLayout: Boolean = false,
+    val splitLongSectionsInSingleColumn: Boolean = true,
     val darkStageTheme: Boolean = true,
     val stageTheme: StageTheme = StageTheme.STUDIO,
     val showAnnotations: Boolean = true,
@@ -51,6 +58,7 @@ data class MusicianViewSettings(
     val sectionProgressColorStyle: SectionProgressColorStyle = SectionProgressColorStyle.NEUTRAL,
     val showBarBeatPill: Boolean = true,
     val showSectionBarPill: Boolean = true,
+    val pdfScrollDirection: PdfScrollDirection = PdfScrollDirection.VERTICAL,
 ) {
     fun effectiveNotationMode(songId: String?): ChordNotationMode {
         if (songId == null) return notationMode

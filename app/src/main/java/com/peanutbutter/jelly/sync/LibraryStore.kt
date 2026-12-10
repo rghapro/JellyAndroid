@@ -12,6 +12,7 @@ import com.peanutbutter.jelly.chartkit.JellySetlistBundle
 import com.peanutbutter.jelly.chartkit.MusicalKey
 import com.peanutbutter.jelly.chartkit.PlainTextChartParser
 import com.peanutbutter.jelly.chartkit.SongChart
+import com.peanutbutter.jelly.practice.PracticeSetManifest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +36,7 @@ data class LibrarySongEntry(
     val hasPdf: Boolean = false,
     val hasMusicXml: Boolean = false,
     val revisionHash: String = "",
+    val sections: List<ArrangementSectionRef> = emptyList(),
     val chartVariants: List<ChartVariantSummary> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
@@ -44,6 +46,7 @@ data class LocalSetlistItem(
     val id: String = UUID.randomUUID().toString(),
     val librarySongId: String,
     val keyOverride: String? = null,
+    val bpmOverride: Double? = null,
 )
 
 @Serializable
@@ -149,6 +152,7 @@ class LibraryStore(context: Context) {
         pdfBytes: ByteArray? = null,
         musicXmlBytes: ByteArray? = null,
         variants: List<ChartVariantSummary> = emptyList(),
+        sections: List<ArrangementSectionRef> = emptyList(),
         variantCharts: Map<String, SongChart> = emptyMap(),
         variantPdfs: Map<String, ByteArray> = emptyMap(),
         variantMusicXmls: Map<String, ByteArray> = emptyMap(),
@@ -191,6 +195,7 @@ class LibraryStore(context: Context) {
             hasPdf = chart.sourceFormat == ChartSourceFormat.PDF || pdfBytes != null || pdfFile(targetId).exists(),
             hasMusicXml = chart.sourceFormat == ChartSourceFormat.MUSIC_XML || musicXmlBytes != null || musicXmlFile(targetId).exists(),
             revisionHash = chart.revisionHash,
+            sections = if (sections.isNotEmpty()) sections else if (existingIdx >= 0) current[existingIdx].sections else emptyList(),
             chartVariants = if (variants.isNotEmpty()) variants else if (existingIdx >= 0) current[existingIdx].chartVariants else emptyList(),
             updatedAtMs = System.currentTimeMillis(),
         )
@@ -261,6 +266,9 @@ class LibraryStore(context: Context) {
         variantChartsById: Map<String, SongChart>,
         variantPdfFilesById: Map<String, File>,
         variantMusicXmlById: Map<String, ByteArray>,
+        setlistIdOverride: String? = null,
+        setlistNameOverride: String? = null,
+        practiceManifest: PracticeSetManifest? = null,
     ): LocalSetlist {
         val items = mutableListOf<LocalSetlistItem>()
         for (song in setlist.songs) {
@@ -285,21 +293,28 @@ class LibraryStore(context: Context) {
                 pdfBytes = pdfBytes,
                 musicXmlBytes = xmlBytes,
                 variants = song.chartVariants,
+                sections = song.sections,
                 variantCharts = vCharts,
                 variantPdfs = vPdfs,
                 variantMusicXmls = vXmls,
             )
-            val keyOverride = if (!song.effectiveKey.equals(chart.baseKey, ignoreCase = true)) {
-                song.effectiveKey
-            } else {
-                null
-            }
-            items.add(LocalSetlistItem(librarySongId = savedEntry.id, keyOverride = keyOverride))
+            val manifestSong = practiceManifest?.songManifest(song.songId, song.title)
+            val manifestKey = manifestSong?.effectiveKey?.trim()?.takeIf { it.isNotEmpty() }
+            val summaryKey = song.effectiveKey.trim().takeIf { it.isNotEmpty() }
+            val keyOverride = manifestKey ?: summaryKey
+            val bpmOverride = manifestSong?.bpm?.takeIf { it > 0.0 } ?: song.bpm.takeIf { it > 0.0 }
+            items.add(
+                LocalSetlistItem(
+                    librarySongId = savedEntry.id,
+                    keyOverride = keyOverride,
+                    bpmOverride = bpmOverride,
+                )
+            )
         }
 
         val localSet = LocalSetlist(
-            id = setlist.setlistId,
-            name = setlist.setlistName.ifBlank { "Live Set" },
+            id = setlistIdOverride ?: setlist.setlistId,
+            name = (setlistNameOverride ?: setlist.setlistName).ifBlank { "Live Set" },
             items = items,
             updatedAtMs = System.currentTimeMillis(),
         )
@@ -307,7 +322,11 @@ class LibraryStore(context: Context) {
         return localSet
     }
 
-    fun importBundle(bundle: JellySetlistBundle): LocalSetlist {
+    fun importBundle(
+        bundle: JellySetlistBundle,
+        preservingSetlistId: String? = null,
+        practiceManifest: PracticeSetManifest? = null,
+    ): LocalSetlist {
         val items = mutableListOf<LocalSetlistItem>()
         for (song in bundle.songs) {
             val chart = bundle.charts[song.songId] ?: SongChart(
@@ -341,19 +360,26 @@ class LibraryStore(context: Context) {
                 pdfBytes = pdfBytes,
                 musicXmlBytes = xmlBytes,
                 variants = song.chartVariants,
+                sections = song.sections,
                 variantCharts = vCharts,
                 variantPdfs = vPdfs,
                 variantMusicXmls = vXmls,
             )
-            val keyOverride = if (!song.effectiveKey.equals(chart.baseKey, ignoreCase = true)) {
-                song.effectiveKey
-            } else {
-                null
-            }
-            items.add(LocalSetlistItem(librarySongId = savedEntry.id, keyOverride = keyOverride))
+            val manifestSong = practiceManifest?.songManifest(song.songId, song.title)
+            val manifestKey = manifestSong?.effectiveKey?.trim()?.takeIf { it.isNotEmpty() }
+            val summaryKey = song.effectiveKey.trim().takeIf { it.isNotEmpty() }
+            val keyOverride = manifestKey ?: summaryKey
+            val bpmOverride = manifestSong?.bpm?.takeIf { it > 0.0 } ?: song.bpm.takeIf { it > 0.0 }
+            items.add(
+                LocalSetlistItem(
+                    librarySongId = savedEntry.id,
+                    keyOverride = keyOverride,
+                    bpmOverride = bpmOverride,
+                )
+            )
         }
         val setlist = LocalSetlist(
-            id = bundle.setlistId,
+            id = preservingSetlistId ?: bundle.setlistId,
             name = bundle.setlistName.ifBlank { "Imported Set" },
             items = items,
             updatedAtMs = System.currentTimeMillis(),
@@ -438,7 +464,7 @@ class LibraryStore(context: Context) {
         return buildSetlistPayload(set)
     }
 
-    fun buildSetlistPayload(setlist: LocalSetlist): BuiltSetlistPayload {
+    fun buildSetlistPayload(setlist: LocalSetlist, practiceManifest: PracticeSetManifest? = null): BuiltSetlistPayload {
         val songMap = _songs.value.associateBy { it.id }
         val summaries = mutableListOf<ChartSetlistSongSummary>()
         val charts = mutableMapOf<String, SongChart>()
@@ -459,12 +485,20 @@ class LibraryStore(context: Context) {
                 loadPdfFileIfExists(v.id)?.let { vPdfs[v.id] = it }
                 loadMusicXmlIfExists(v.id)?.let { vXmls[v.id] = it }
             }
-            val effectiveKey = item.keyOverride ?: entry.baseKey
+            val practiceSong = practiceManifest?.songManifest(entry.id, entry.title)
+            val itemKey = item.keyOverride?.trim()?.takeIf { it.isNotEmpty() }
+            val manifestKey = practiceSong?.effectiveKey?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveKey = itemKey ?: manifestKey ?: entry.baseKey
+            val effectiveBpm = item.bpmOverride?.takeIf { it > 0.0 }
+                ?: practiceSong?.bpm?.takeIf { it > 0.0 }
+                ?: entry.bpm
             val origKey = MusicalKey.parse(entry.baseKey)
             val effKey = MusicalKey.parse(effectiveKey)
             val semis = if (origKey != null && effKey != null) origKey.root.semitonesTo(effKey.root) else 0
-            val sections = chart.sections.map {
-                ArrangementSectionRef(id = it.id, name = it.name, abbreviation = it.abbreviation)
+            val sections = entry.sections.ifEmpty {
+                chart.sections.map {
+                    ArrangementSectionRef(id = it.id, name = it.name, abbreviation = it.abbreviation)
+                }
             }
             summaries.add(
                 ChartSetlistSongSummary(
@@ -472,7 +506,7 @@ class LibraryStore(context: Context) {
                     sourceSongId = entry.sourceSongId,
                     title = entry.title,
                     artist = entry.artist,
-                    bpm = entry.bpm,
+                    bpm = effectiveBpm,
                     originalKey = entry.baseKey,
                     effectiveKey = effectiveKey,
                     transposeSemitones = semis,

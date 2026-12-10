@@ -5,6 +5,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -226,9 +229,15 @@ fun RootStageScreen(
         val uri = incomingImportUri ?: return@LaunchedEffect
         try {
             val fileName = queryFileName(context, uri) ?: "import.jellyset"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: error("Could not read file")
-            syncClient.importFilesToLibrary(listOf(fileName to bytes))
+            if (fileName.endsWith(".jellypractice", ignoreCase = true)) {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    syncClient.importPracticeArchiveStream(stream)
+                } ?: error("Could not read file")
+            } else {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("Could not read file")
+                syncClient.importFilesToLibrary(listOf(fileName to bytes))
+            }
         } catch (e: Exception) {
             importError = e.localizedMessage ?: "Failed to open file"
         } finally {
@@ -241,13 +250,22 @@ fun RootStageScreen(
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
             try {
-                val files = uris.map { uri ->
+                val regularFiles = mutableListOf<Pair<String, ByteArray>>()
+                for (uri in uris) {
                     val fileName = queryFileName(context, uri) ?: "chart.cho"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("Could not read $fileName")
-                    fileName to bytes
+                    if (fileName.endsWith(".jellypractice", ignoreCase = true)) {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            syncClient.importPracticeArchiveStream(stream)
+                        } ?: error("Could not read $fileName")
+                    } else {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error("Could not read $fileName")
+                        regularFiles.add(fileName to bytes)
+                    }
                 }
-                syncClient.importFilesToLibrary(files)
+                if (regularFiles.isNotEmpty()) {
+                    syncClient.importFilesToLibrary(regularFiles)
+                }
             } catch (e: Exception) {
                 importError = e.localizedMessage ?: "Failed to import file"
             }
@@ -355,72 +373,96 @@ fun RootStageScreen(
             color = MaterialTheme.colorScheme.background,
         ) {
             Box(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
-            if (isTablet) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    if (isSidebarVisibleOnTablet) {
-                        Box(
-                            modifier = Modifier
-                                .width(300.dp)
-                                .fillMaxHeight()
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        if (isTablet) {
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                if (isSidebarVisibleOnTablet) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(300.dp)
+                                            .fillMaxHeight()
+                                    ) {
+                                        SetlistSidebar(
+                                            syncClient = syncClient,
+                                            uiState = uiState,
+                                            onOpenConnect = { isHostDialogOpen = true },
+                                            onImportOffline = {
+                                                filePicker.launch(arrayOf("*/*"))
+                                            },
+                                            onLinkCloudFolder = {
+                                                folderPicker.launch(null)
+                                            },
+                                        )
+                                    }
+                                    VerticalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
+                                }
+                                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                    ChartStageScreen(
+                                        syncClient = syncClient,
+                                        uiState = uiState,
+                                        onOpenConnect = { isHostDialogOpen = true },
+                                        onToggleSidebar = { isSidebarVisibleOnTablet = !isSidebarVisibleOnTablet },
+                                    )
+                                }
+                            }
+                        } else {
+                            ModalNavigationDrawer(
+                                drawerState = drawerState,
+                                drawerContent = {
+                                    ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
+                                        SetlistSidebar(
+                                            syncClient = syncClient,
+                                            uiState = uiState,
+                                            onOpenConnect = {
+                                                scope.launch { drawerState.close() }
+                                                isHostDialogOpen = true
+                                            },
+                                            onImportOffline = {
+                                                scope.launch { drawerState.close() }
+                                                filePicker.launch(arrayOf("*/*"))
+                                            },
+                                            onLinkCloudFolder = {
+                                                scope.launch { drawerState.close() }
+                                                folderPicker.launch(null)
+                                            },
+                                            onSongSelected = {
+                                                scope.launch { drawerState.close() }
+                                            },
+                                        )
+                                    }
+                                },
+                            ) {
+                                ChartStageScreen(
+                                    syncClient = syncClient,
+                                    uiState = uiState,
+                                    onOpenConnect = { isHostDialogOpen = true },
+                                    onToggleSidebar = { scope.launch { drawerState.open() } },
+                                )
+                            }
+                        }
+                    if (uiState.isPracticeModeActive) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = uiState.isPracticeMixerOpen,
+                            enter = expandVertically(),
+                            exit = shrinkVertically(),
+                            modifier = Modifier.align(Alignment.BottomCenter),
                         ) {
-                            SetlistSidebar(
+                            PracticeMixerDrawer(
                                 syncClient = syncClient,
-                                uiState = uiState,
-                                onOpenConnect = { isHostDialogOpen = true },
-                                onImportOffline = {
-                                    filePicker.launch(arrayOf("*/*"))
-                                },
-                                onLinkCloudFolder = {
-                                    folderPicker.launch(null)
-                                },
+                                onClose = { syncClient.setPracticeMixerOpen(false) },
                             )
                         }
-                        VerticalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
                     }
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        ChartStageScreen(
+                    }
+
+                    if (uiState.isPracticeModeActive) {
+                        PracticeTransportBar(
                             syncClient = syncClient,
                             uiState = uiState,
-                            onOpenConnect = { isHostDialogOpen = true },
-                            onToggleSidebar = { isSidebarVisibleOnTablet = !isSidebarVisibleOnTablet },
                         )
                     }
                 }
-            } else {
-                ModalNavigationDrawer(
-                    drawerState = drawerState,
-                    drawerContent = {
-                        ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
-                            SetlistSidebar(
-                                syncClient = syncClient,
-                                uiState = uiState,
-                                onOpenConnect = {
-                                    scope.launch { drawerState.close() }
-                                    isHostDialogOpen = true
-                                },
-                                onImportOffline = {
-                                    scope.launch { drawerState.close() }
-                                    filePicker.launch(arrayOf("*/*"))
-                                },
-                                onLinkCloudFolder = {
-                                    scope.launch { drawerState.close() }
-                                    folderPicker.launch(null)
-                                },
-                                onSongSelected = {
-                                    scope.launch { drawerState.close() }
-                                },
-                            )
-                        }
-                    },
-                ) {
-                    ChartStageScreen(
-                        syncClient = syncClient,
-                        uiState = uiState,
-                        onOpenConnect = { isHostDialogOpen = true },
-                        onToggleSidebar = { scope.launch { drawerState.open() } },
-                    )
-                }
-            }
             }
         }
 

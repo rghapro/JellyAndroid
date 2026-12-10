@@ -21,12 +21,14 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -166,6 +168,7 @@ import com.peanutbutter.jelly.sync.InkPoint
 import com.peanutbutter.jelly.sync.InkStroke
 import com.peanutbutter.jelly.sync.JellySyncClient
 import com.peanutbutter.jelly.sync.JellyUiState
+import com.peanutbutter.jelly.sync.PdfScrollDirection
 import com.peanutbutter.jelly.sync.SectionProgressColorStyle
 import com.peanutbutter.jelly.sync.StageTheme
 import kotlinx.coroutines.isActive
@@ -300,6 +303,7 @@ fun ChartStageScreen(
                     val (songIdx, pageSong) = visibleSongEntries[pageIndex]
                     val isViewedPage = songIdx == uiState.viewedSongIndex
                     val isLiveFollowedPage = uiState.isFollowingLive && songIdx == uiState.liveSongIndex
+                    val isPlaybackActive = isLiveFollowedPage || (uiState.isPracticeModeActive && isViewedPage)
                     val pageChart = syncClient.chartFor(pageSong, uiState)
                     val pageDrawingKey = syncClient.drawingKeyFor(pageSong, uiState)
                     val pageLiveKey = remember(pageSong.effectiveKey, pageChart?.baseKey, uiState.liveKey, isViewedPage) {
@@ -325,14 +329,21 @@ fun ChartStageScreen(
                         Column(modifier = Modifier.fillMaxSize()) {
                             SectionPillsStrip(
                                 resolvedSections = resolvedSections,
-                                activeSectionId = if (isLiveFollowedPage) uiState.activeSectionId else null,
-                                enqueuedSectionId = if (isLiveFollowedPage) uiState.enqueuedSectionId else null,
-                                nextSectionId = if (isLiveFollowedPage) uiState.nextSectionId else null,
+                                activeSectionId = if (isPlaybackActive) uiState.activeSectionId else null,
+                                enqueuedSectionId = if (isPlaybackActive) uiState.enqueuedSectionId else null,
+                                nextSectionId = if (isPlaybackActive) uiState.nextSectionId else null,
                                 theme = theme,
-                                onSelectSection = { manualScrollSectionId = it },
+                                onSelectSection = { secId ->
+                                    manualScrollSectionId = secId
+                                    if (uiState.isPracticeModeActive && isViewedPage) {
+                                        resolvedSections.firstOrNull { it.arrangementSection.id == secId }?.let {
+                                            syncClient.practiceEngine.jumpToSection(it.arrangementSection)
+                                        }
+                                    }
+                                },
                             )
 
-                            if (isLiveFollowedPage) {
+                            if (isPlaybackActive) {
                                 uiState.enqueuedSectionName?.let { enqueuedName ->
                                     Row(
                                         modifier = Modifier
@@ -392,6 +403,7 @@ fun ChartStageScreen(
                                         undoNonce = if (isViewedPage) inkUndoNonce else 0,
                                         clearNonce = if (isViewedPage) inkClearNonce else 0,
                                         invertColors = uiState.settings.isPdfInverted(pageSong.songId),
+                                        scrollDirection = uiState.settings.pdfScrollDirection,
                                         theme = theme,
                                         onClearManualScroll = { manualScrollSectionId = null },
                                     )
@@ -432,7 +444,7 @@ fun ChartStageScreen(
                                             chartBaseKey = pageBaseKey,
                                             effectiveLiveKey = pageLiveKey,
                                             capo = uiState.settings.effectiveCapo(pageSong.songId),
-                                            isLiveActive = isLiveFollowedPage,
+                                            isLiveActive = isPlaybackActive,
                                             isViewedPage = isViewedPage,
                                             manualScrollSectionId = if (isViewedPage) manualScrollSectionId else null,
                                             showAnnotations = uiState.settings.showAnnotations,
@@ -696,39 +708,6 @@ private fun StageHeaderBar(
                         )
                     }
                     Spacer(Modifier.width(6.dp))
-                } else if (song != null && currentChart?.sourceFormat == ChartSourceFormat.PDF) {
-                    val isInverted = uiState.settings.isPdfInverted(song.songId)
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isInverted) JellyTheme.pbBlue.copy(alpha = 0.18f) else JellyTheme.controlFill(theme))
-                            .border(
-                                1.dp,
-                                if (isInverted) JellyTheme.pbBlue.copy(alpha = 0.6f) else JellyTheme.controlBorder(theme),
-                                RoundedCornerShape(6.dp),
-                            )
-                            .clickable {
-                                syncClient.updateSettings { it.withPdfInverted(song.songId, !isInverted) }
-                            }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Contrast,
-                            contentDescription = null,
-                            tint = if (isInverted) JellyTheme.pbBlue else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = "INVERT",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Black,
-                            color = if (isInverted) JellyTheme.pbBlue else MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
                 }
                 if (song != null) {
                     Box(
@@ -790,11 +769,48 @@ private fun StageHeaderBar(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val defaultKey = remember(song?.effectiveKey) {
+                    val raw = song?.effectiveKey?.trim().orEmpty()
+                    if (raw.isEmpty()) "" else (MusicalKey.parse(raw)?.displayName ?: raw)
+                }
+                val liveKeyNormalized = remember(uiState.liveKey) {
+                    val raw = uiState.liveKey.trim()
+                    if (raw.isEmpty()) "" else (MusicalKey.parse(raw)?.displayName ?: raw)
+                }
+                val isKeyChanged = defaultKey.isNotEmpty() && liveKeyNormalized.isNotEmpty() && liveKeyNormalized != defaultKey
+                val keyLabelColor by animateColorAsState(
+                    targetValue = if (isKeyChanged) {
+                        if (dark) JellyTheme.pbAmberText else JellyTheme.pbGoldChordLight
+                    } else {
+                        JellyTheme.mutedText(theme)
+                    },
+                    animationSpec = tween(150),
+                    label = "keyLabel",
+                )
+                val keyValueColor by animateColorAsState(
+                    targetValue = if (isKeyChanged) {
+                        if (dark) JellyTheme.pbAmberText else JellyTheme.pbGoldChordLight
+                    } else {
+                        JellyTheme.pbBlue
+                    },
+                    animationSpec = tween(150),
+                    label = "keyValue",
+                )
+                val keyBgColor by animateColorAsState(
+                    targetValue = if (isKeyChanged) JellyTheme.pbAmber.copy(alpha = 0.22f) else JellyTheme.readoutFill(theme),
+                    animationSpec = tween(150),
+                    label = "keyBg",
+                )
+                val keyBorderColor by animateColorAsState(
+                    targetValue = if (isKeyChanged) JellyTheme.pbAmber.copy(alpha = 0.65f) else JellyTheme.controlBorder(theme),
+                    animationSpec = tween(150),
+                    label = "keyBorder",
+                )
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(JellyTheme.readoutFill(theme))
-                        .border(1.dp, JellyTheme.controlBorder(theme), RoundedCornerShape(6.dp))
+                        .background(keyBgColor)
+                        .border(if (isKeyChanged) 1.5.dp else 1.dp, keyBorderColor, RoundedCornerShape(6.dp))
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -803,7 +819,7 @@ private fun StageHeaderBar(
                         text = "KEY",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
-                        color = JellyTheme.mutedText(theme),
+                        color = keyLabelColor,
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -811,7 +827,7 @@ private fun StageHeaderBar(
                         text = keyValue,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Black,
-                        color = JellyTheme.pbBlue,
+                        color = keyValueColor,
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -883,6 +899,40 @@ private fun StageHeaderBar(
                     }
                 }
                 Spacer(Modifier.weight(1f))
+                if (song != null && currentChart?.sourceFormat == ChartSourceFormat.PDF) {
+                    val isInverted = uiState.settings.isPdfInverted(song.songId)
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isInverted) JellyTheme.pbBlue.copy(alpha = 0.18f) else JellyTheme.controlFill(theme))
+                            .border(
+                                1.dp,
+                                if (isInverted) JellyTheme.pbBlue.copy(alpha = 0.6f) else JellyTheme.controlBorder(theme),
+                                RoundedCornerShape(6.dp),
+                            )
+                            .clickable {
+                                syncClient.updateSettings { it.withPdfInverted(song.songId, !isInverted) }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Contrast,
+                            contentDescription = null,
+                            tint = if (isInverted) JellyTheme.pbBlue else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "INVERT",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Black,
+                            color = if (isInverted) JellyTheme.pbBlue else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
         }
         HorizontalDivider(color = JellyTheme.divider(theme))
@@ -1042,8 +1092,14 @@ private fun StructuredChartScrollView(
         scrollState.scrollTo(0)
     }
 
-    LaunchedEffect(uiState.activeSectionId, uiState.isFollowingLive, songId, isLiveActive) {
-        if (isLiveActive && uiState.isFollowingLive) {
+    LaunchedEffect(uiState.activeSectionId, uiState.isFollowingLive, uiState.isPracticeModeActive, songId, isLiveActive) {
+        if (isLiveActive && (uiState.isFollowingLive || uiState.isPracticeModeActive)) {
+            uiState.activeSectionId?.let { scrollToArrangementSection(it) }
+        }
+    }
+
+    LaunchedEffect(uiState.isPracticeMixerOpen, isViewedPage) {
+        if (isViewedPage && uiState.isPracticeModeActive && uiState.isPracticeMixerOpen) {
             uiState.activeSectionId?.let { scrollToArrangementSection(it) }
         }
     }
@@ -1095,6 +1151,9 @@ private fun StructuredChartScrollView(
                                 onMoveColumn = { targetCol ->
                                     moveCardToColumn(syncClient, uiState, songId, groupedSections, group.id, targetCol)
                                 },
+                                onPracticeTap = if (uiState.isPracticeModeActive) {
+                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                } else null,
                                 modifier = Modifier.onGloballyPositioned { coords ->
                                     cardPositions[group.id] = coords.positionInParent().y.roundToInt()
                                 },
@@ -1122,6 +1181,9 @@ private fun StructuredChartScrollView(
                                 onMoveColumn = { targetCol ->
                                     moveCardToColumn(syncClient, uiState, songId, groupedSections, group.id, targetCol)
                                 },
+                                onPracticeTap = if (uiState.isPracticeModeActive) {
+                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                } else null,
                                 modifier = Modifier.onGloballyPositioned { coords ->
                                     cardPositions[group.id] = coords.positionInParent().y.roundToInt()
                                 },
@@ -1130,31 +1192,38 @@ private fun StructuredChartScrollView(
                     }
                 }
             } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                ) {
-                    for (group in groupedSections) {
-                        SectionCard(
-                            syncClient = syncClient,
-                            group = group,
-                            isActive = isLiveActive && group.contains(uiState.activeSectionId),
-                            isEnqueued = isLiveActive && group.contains(uiState.enqueuedSectionId),
-                            activePartIndex = if (isLiveActive) group.activePartIndex(uiState.activeSectionId) else null,
-                            settings = uiState.settings,
-                            notationMode = uiState.settings.effectiveNotationMode(songId),
-                            chartBaseKey = chartBaseKey,
-                            effectiveLiveKey = effectiveLiveKey,
-                            capo = capo,
-                            allowColumnMove = false,
-                            currentColumn = 0,
-                            onMoveColumn = {},
-                            modifier = Modifier.onGloballyPositioned { coords ->
-                                cardPositions[group.id] = coords.positionInParent().y.roundToInt()
-                            },
-                        )
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val singleColCardWidthDp = (maxWidth.value - 40f).coerceAtLeast(0f)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
+                        for (group in groupedSections) {
+                            SectionCard(
+                                syncClient = syncClient,
+                                group = group,
+                                isActive = isLiveActive && group.contains(uiState.activeSectionId),
+                                isEnqueued = isLiveActive && group.contains(uiState.enqueuedSectionId),
+                                activePartIndex = if (isLiveActive) group.activePartIndex(uiState.activeSectionId) else null,
+                                settings = uiState.settings,
+                                notationMode = uiState.settings.effectiveNotationMode(songId),
+                                chartBaseKey = chartBaseKey,
+                                effectiveLiveKey = effectiveLiveKey,
+                                capo = capo,
+                                allowColumnMove = false,
+                                currentColumn = 0,
+                                onMoveColumn = {},
+                                onPracticeTap = if (uiState.isPracticeModeActive) {
+                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                } else null,
+                                singleColumnCardWidthDp = if (uiState.settings.splitLongSectionsInSingleColumn) singleColCardWidthDp else null,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    cardPositions[group.id] = coords.positionInParent().y.roundToInt()
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1244,6 +1313,8 @@ private fun SectionCard(
     allowColumnMove: Boolean,
     currentColumn: Int,
     onMoveColumn: (Int) -> Unit,
+    onPracticeTap: (() -> Unit)? = null,
+    singleColumnCardWidthDp: Float? = null,
     modifier: Modifier = Modifier,
 ) {
     val theme = settings.stageTheme
@@ -1270,9 +1341,11 @@ private fun SectionCard(
                 .then(
                     if (allowColumnMove) {
                         Modifier.combinedClickable(
-                            onClick = {},
+                            onClick = { onPracticeTap?.invoke() },
                             onLongClick = { menuExpanded = true },
                         )
+                    } else if (onPracticeTap != null) {
+                        Modifier.clickable { onPracticeTap() }
                     } else {
                         Modifier
                     }
@@ -1363,31 +1436,80 @@ private fun SectionCard(
                     )
                 }
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val chartSection = group.chartSection
-                    if (chartSection != null) {
-                        for (line in chartSection.lines) {
-                            ChartLineView(
-                                line = line,
-                                settings = settings,
-                                notationMode = notationMode,
-                                chartBaseKey = chartBaseKey,
-                                effectiveLiveKey = effectiveLiveKey,
-                                capo = capo,
+                val chartSection = group.chartSection
+                val splitCols = if (chartSection != null) {
+                    splitLinesForWideCard(
+                        lines = chartSection.lines,
+                        cardWidthDp = singleColumnCardWidthDp,
+                        fontSizeSp = settings.fontSizeSp,
+                    )
+                } else null
+
+                if (splitCols != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(24.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            for (line in splitCols.first) {
+                                ChartLineView(
+                                    line = line,
+                                    settings = settings,
+                                    notationMode = notationMode,
+                                    chartBaseKey = chartBaseKey,
+                                    effectiveLiveKey = effectiveLiveKey,
+                                    capo = capo,
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            for (line in splitCols.second) {
+                                ChartLineView(
+                                    line = line,
+                                    settings = settings,
+                                    notationMode = notationMode,
+                                    chartBaseKey = chartBaseKey,
+                                    effectiveLiveKey = effectiveLiveKey,
+                                    capo = capo,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (chartSection != null) {
+                            for (line in chartSection.lines) {
+                                ChartLineView(
+                                    line = line,
+                                    settings = settings,
+                                    notationMode = notationMode,
+                                    chartBaseKey = chartBaseKey,
+                                    effectiveLiveKey = effectiveLiveKey,
+                                    capo = capo,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "—",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                color = JellyTheme.mutedText(theme),
                             )
                         }
-                    } else {
-                        Text(
-                            text = "—",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            color = JellyTheme.mutedText(theme),
-                        )
                     }
                 }
             }
@@ -1408,6 +1530,31 @@ private fun SectionCard(
             }
         }
     }
+}
+
+private fun splitLinesForWideCard(
+    lines: List<ChartLine>,
+    cardWidthDp: Float?,
+    fontSizeSp: Float,
+): Pair<List<ChartLine>, List<ChartLine>>? {
+    if (cardWidthDp == null || cardWidthDp < 540f) return null
+    val nonEmptyCount = lines.count { it.kind != ChartLineKind.EMPTY }
+    if (nonEmptyCount < 5) return null
+
+    val halfColWidth = (cardWidthDp.toDouble() - 28.0 - 24.0) / 2.0
+    for (line in lines) {
+        val lyricLen = line.plainLyrics.length
+        val chordLen = line.segments.mapNotNull { it.chord }.joinToString("  ").length
+        val estimatedWidth = maxOf(lyricLen, chordLen).toDouble() * fontSizeSp.toDouble() * 0.58 + 16.0
+        if (estimatedWidth > halfColWidth) return null
+    }
+
+    var splitIndex = (lines.size + 1) / 2
+    while (splitIndex < lines.size && lines[splitIndex].kind == ChartLineKind.EMPTY) {
+        splitIndex++
+    }
+    if (splitIndex <= 0 || splitIndex >= lines.size) return null
+    return lines.subList(0, splitIndex) to lines.subList(splitIndex, lines.size)
 }
 
 @Composable
@@ -1754,6 +1901,7 @@ private fun PdfChartView(
     undoNonce: Int = 0,
     clearNonce: Int = 0,
     invertColors: Boolean,
+    scrollDirection: PdfScrollDirection = PdfScrollDirection.VERTICAL,
     theme: StageTheme,
     onClearManualScroll: () -> Unit,
 ) {
@@ -1761,6 +1909,7 @@ private fun PdfChartView(
     val bitmaps = remember(songId, pdfFile.absolutePath) {
         renderPdfPages(pdfFile)
     }
+    val pdfPagerState = rememberPagerState(initialPage = 0, pageCount = { bitmaps.size.coerceAtLeast(1) })
     val invertColorFilter = remember(invertColors) {
         if (invertColors) {
             ColorFilter.colorMatrix(
@@ -1791,52 +1940,119 @@ private fun PdfChartView(
             it.chartSectionId == chartSecId || it.chartSectionId == sectionId
         }
         val pageIndex = (anchor?.pageIndex ?: 0).coerceIn(0, bitmaps.lastIndex)
-        val bmpHeight = bitmaps[pageIndex].height
-        val offset = ((anchor?.normalizedY ?: 0.0) * bmpHeight).roundToInt()
-        listState.animateScrollToItem(index = pageIndex, scrollOffset = offset)
+        if (scrollDirection == PdfScrollDirection.HORIZONTAL) {
+            pdfPagerState.animateScrollToPage(pageIndex)
+        } else {
+            val bmpHeight = bitmaps[pageIndex].height
+            val offset = ((anchor?.normalizedY ?: 0.0) * bmpHeight).roundToInt()
+            listState.animateScrollToItem(index = pageIndex, scrollOffset = offset)
+        }
     }
 
-    LaunchedEffect(activeSectionId) {
+    LaunchedEffect(activeSectionId, scrollDirection) {
         activeSectionId?.let { scrollToArrangementSection(it) }
     }
 
-    LaunchedEffect(manualScrollSectionId) {
+    LaunchedEffect(manualScrollSectionId, scrollDirection) {
         manualScrollSectionId?.let {
             scrollToArrangementSection(it)
             onClearManualScroll()
         }
     }
 
-    LazyColumn(
-        state = listState,
-        userScrollEnabled = !isEditingInk,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(JellyTheme.stageBackground(theme)),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        itemsIndexed(bitmaps) { pageIdx, bmp ->
-            Box(modifier = Modifier.fillMaxWidth()) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.FillWidth,
-                    colorFilter = invertColorFilter,
-                    modifier = Modifier.fillMaxWidth(),
+    if (scrollDirection == PdfScrollDirection.HORIZONTAL) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(JellyTheme.stageBackground(theme)),
+        ) {
+            if (bitmaps.isNotEmpty()) {
+                HorizontalPager(
+                    state = pdfPagerState,
+                    userScrollEnabled = !isEditingInk && bitmaps.size > 1,
+                    modifier = Modifier.fillMaxSize(),
+                ) { pageIdx ->
+                    val bmp = bitmaps[pageIdx]
+                    val aspect = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceAtLeast(0.1f)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(modifier = Modifier.aspectRatio(aspect)) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                colorFilter = invertColorFilter,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (showAnnotations) {
+                                InkAnnotationCanvas(
+                                    syncClient = syncClient,
+                                    drawingKey = "${drawingKey}_page_$pageIdx",
+                                    legacyFallbackSongId = if (pageIdx == 0) songId else "",
+                                    isEditing = isEditingInk,
+                                    isEraserMode = isEraserMode,
+                                    penColorArgb = penColorArgb,
+                                    undoNonce = undoNonce,
+                                    clearNonce = clearNonce,
+                                    normalizedCoordinates = true,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (!isEditingInk && bitmaps.size > 1) {
+                Text(
+                    text = "Page ${pdfPagerState.currentPage + 1} / ${bitmaps.size}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp)
+                        .clip(CircleShape)
+                        .background(JellyTheme.modalCardBackground(theme).copy(alpha = 0.88f))
+                        .border(1.dp, JellyTheme.controlBorder(theme), CircleShape)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
                 )
-                if (showAnnotations) {
-                    InkAnnotationCanvas(
-                        syncClient = syncClient,
-                        drawingKey = "${drawingKey}_page_$pageIdx",
-                        legacyFallbackSongId = if (pageIdx == 0) songId else "",
-                        isEditing = isEditingInk,
-                        isEraserMode = isEraserMode,
-                        penColorArgb = penColorArgb,
-                        undoNonce = undoNonce,
-                        clearNonce = clearNonce,
-                        normalizedCoordinates = true,
-                        modifier = Modifier.matchParentSize(),
+            }
+        }
+    } else {
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = !isEditingInk,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(JellyTheme.stageBackground(theme)),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            itemsIndexed(bitmaps) { pageIdx, bmp ->
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.FillWidth,
+                        colorFilter = invertColorFilter,
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    if (showAnnotations) {
+                        InkAnnotationCanvas(
+                            syncClient = syncClient,
+                            drawingKey = "${drawingKey}_page_$pageIdx",
+                            legacyFallbackSongId = if (pageIdx == 0) songId else "",
+                            isEditing = isEditingInk,
+                            isEraserMode = isEraserMode,
+                            penColorArgb = penColorArgb,
+                            undoNonce = undoNonce,
+                            clearNonce = clearNonce,
+                            normalizedCoordinates = true,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
                 }
             }
         }
@@ -2467,6 +2683,25 @@ private fun QuickSettingsMenu(
                     onCheckedChange = { checked -> syncClient.updateSettings { it.copy(twoColumnLayout = checked) } },
                 )
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "2-Column Long Sections",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (s.twoColumnLayout) 0.42f else 1f),
+                )
+                Switch(
+                    checked = s.splitLongSectionsInSingleColumn,
+                    enabled = !s.twoColumnLayout,
+                    onCheckedChange = { checked ->
+                        syncClient.updateSettings { it.copy(splitLongSectionsInSingleColumn = checked) }
+                    },
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2804,6 +3039,25 @@ private fun ChartAndDisplayTab(
                 onCheckedChange = { checked -> syncClient.updateSettings { it.copy(twoColumnLayout = checked) } },
             )
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "2-Column Long Sections",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (s.twoColumnLayout) 0.42f else 1f),
+            )
+            Switch(
+                checked = s.splitLongSectionsInSingleColumn,
+                enabled = !s.twoColumnLayout,
+                onCheckedChange = { checked ->
+                    syncClient.updateSettings { it.copy(splitLongSectionsInSingleColumn = checked) }
+                },
+            )
+        }
         if (s.twoColumnLayout && currentSongId != null && s.columnOverridesBySongId.containsKey(currentSongId)) {
             TextButton(
                 onClick = {
@@ -2854,6 +3108,20 @@ private fun ChartAndDisplayTab(
                     checked = isInv,
                     onCheckedChange = { checked -> syncClient.updateSettings { it.withPdfInverted(currentSongId, checked) } },
                 )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("PDF Scrolling", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                val dirs = PdfScrollDirection.entries
+                dirs.forEachIndexed { idx, dir ->
+                    SegmentedButton(
+                        selected = s.pdfScrollDirection == dir,
+                        onClick = { syncClient.updateSettings { it.copy(pdfScrollDirection = dir) } },
+                        shape = SegmentedButtonDefaults.itemShape(idx, dirs.size),
+                    ) { Text(dir.displayName, maxLines = 1) }
+                }
             }
         }
     }

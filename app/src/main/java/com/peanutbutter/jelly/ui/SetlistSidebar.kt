@@ -41,6 +41,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peanutbutter.jelly.sync.JellyConnectionState
+import com.peanutbutter.jelly.practice.PracticeDownloadState
 import com.peanutbutter.jelly.sync.JellySyncClient
 import com.peanutbutter.jelly.sync.JellyUiState
 import com.peanutbutter.jelly.sync.LibrarySongEntry
@@ -99,6 +101,7 @@ fun SetlistSidebar(
 
     val librarySongs by syncClient.libraryStore.songs.collectAsState()
     val customSetlists by syncClient.libraryStore.setlists.collectAsState()
+    val practiceSetIds by syncClient.practiceStore.availableSetlistIds.collectAsState()
     val cloudLinked by syncClient.cloudSync.isLinked.collectAsState()
     val cloudFolderName by syncClient.cloudSync.folderName.collectAsState()
     val cloudSetlists by syncClient.cloudSync.cloudSetlists.collectAsState()
@@ -277,7 +280,7 @@ fun SetlistSidebar(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                val displayedSet = uiState.setlist
+                val displayedSet = uiState.liveSessionSetlist ?: uiState.setlist
                 if (displayedSet != null) {
                     Row(
                         modifier = Modifier
@@ -315,7 +318,7 @@ fun SetlistSidebar(
                         itemsIndexed(visibleEntries, key = { _, entry -> "${entry.index}_${entry.value.songId}" }) { displayIdx, entry ->
                             val idx = entry.index
                             val song = entry.value
-                            val isViewed = idx == uiState.viewedSongIndex
+                            val isViewed = uiState.stageSource == StageSource.Live && idx == uiState.viewedSongIndex
                             val isSkipped = syncClient.isSongSkipped(song, uiState)
                             val isLocallySkipped = song.songId in uiState.settings.locallySkippedSongIds
                             var menuExpanded by remember { mutableStateOf(false) }
@@ -331,6 +334,9 @@ fun SetlistSidebar(
                                         )
                                         .combinedClickable(
                                             onClick = {
+                                                if (uiState.stageSource != StageSource.Live) {
+                                                    syncClient.returnToLive()
+                                                }
                                                 syncClient.selectSong(idx)
                                                 onSongSelected()
                                             },
@@ -413,6 +419,37 @@ fun SetlistSidebar(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    if (uiState.connectionState.isConnected && uiState.stageSource == StageSource.Live) {
+                        Spacer(Modifier.height(4.dp))
+                        val dlState = uiState.practiceDownloadState
+                        OutlinedButton(
+                            onClick = { syncClient.downloadCurrentLiveSetForPractice() },
+                            enabled = !dlState.isActive,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (dlState.isActive) "Preparing Practice…" else "Download Set for Practice", fontSize = 12.sp)
+                        }
+                        when (dlState) {
+                            is PracticeDownloadState.Preparing -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                                Text(dlState.message, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                            }
+                            is PracticeDownloadState.Downloading -> {
+                                LinearProgressIndicator(progress = { dlState.progress }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                                Text(dlState.detail, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                            }
+                            is PracticeDownloadState.Completed -> {
+                                Text(dlState.message, fontSize = 11.sp, color = JellyTheme.pbGreen)
+                            }
+                            is PracticeDownloadState.Failed -> {
+                                Text(dlState.message, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                            }
+                            PracticeDownloadState.Idle -> {}
                         }
                     }
 
@@ -583,42 +620,137 @@ fun SetlistSidebar(
                     } else {
                         items(customSetlists, key = { it.id }) { setlist ->
                             val isActive = (uiState.stageSource as? StageSource.LocalSet)?.id == setlist.id
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent)
-                                    .clickable {
-                                        syncClient.openLocalSetlist(setlist)
-                                        onSongSelected()
+                            val hasPractice = setlist.id in practiceSetIds
+                            val practiceManifest = remember(setlist.id, hasPractice) {
+                                if (hasPractice) syncClient.practiceStore.manifest(setlist.id) else null
+                            }
+                            val diskLabel = remember(setlist.id, hasPractice) {
+                                if (hasPractice) syncClient.practiceStore.formattedDiskUsage(setlist.id) else null
+                            }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent)
+                                        .clickable {
+                                            syncClient.openLocalSetlist(setlist)
+                                            onSongSelected()
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = setlist.name,
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (hasPractice) {
+                                                Text(
+                                                    text = "PRACTICE",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Black,
+                                                    color = Color(0xFF32C5FF),
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(Color(0xFF32C5FF).copy(alpha = 0.16f))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = if (diskLabel != null) "${setlist.items.size} songs • $diskLabel" else "${setlist.items.size} songs",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                        )
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = setlist.name,
-                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = "${setlist.items.size} songs",
-                                        fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                                    )
+                                    IconButton(
+                                        onClick = { editingSetlist = setlist },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Edit Set", modifier = Modifier.size(16.dp))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (uiState.activePracticeSetlistId == setlist.id) {
+                                                syncClient.exitPracticeMode()
+                                            }
+                                            syncClient.practiceStore.deletePracticeAudio(setlist.id)
+                                            syncClient.libraryStore.deleteSetlist(setlist.id)
+                                        },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete Set", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                    }
                                 }
-                                IconButton(
-                                    onClick = { editingSetlist = setlist },
-                                    modifier = Modifier.size(28.dp),
-                                ) {
-                                    Icon(Icons.Default.Edit, contentDescription = "Edit Set", modifier = Modifier.size(16.dp))
-                                }
-                                IconButton(
-                                    onClick = { syncClient.libraryStore.deleteSetlist(setlist.id) },
-                                    modifier = Modifier.size(28.dp),
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Delete Set", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+
+                                if (isActive) {
+                                    val songMap = remember(librarySongs) { librarySongs.associateBy { it.id } }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp, top = 2.dp, bottom = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        setlist.items.forEachIndexed { idx, item ->
+                                            val entry = songMap[item.librarySongId]
+                                            if (entry != null) {
+                                                val isSongSelected = uiState.viewedSongIndex == idx
+                                                val pSong = practiceManifest?.songManifest(entry.id, entry.title)
+                                                val itemKey = item.keyOverride?.trim()?.takeIf { it.isNotEmpty() }
+                                                val manKey = pSong?.effectiveKey?.trim()?.takeIf { it.isNotEmpty() }
+                                                val displayKey = itemKey ?: manKey ?: entry.baseKey
+                                                val displayBpm = item.bpmOverride?.takeIf { it > 0.0 }
+                                                    ?: pSong?.bpm?.takeIf { it > 0.0 }
+                                                    ?: entry.bpm
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(
+                                                            if (isSongSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                                            else Color.Transparent
+                                                        )
+                                                        .clickable {
+                                                            syncClient.openLocalSetlist(setlist, initialIndex = idx)
+                                                            onSongSelected()
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "${idx + 1}",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                                                        modifier = Modifier.width(16.dp),
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = entry.title,
+                                                            fontSize = 13.sp,
+                                                            fontWeight = if (isSongSelected) FontWeight.Bold else FontWeight.Normal,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        Text(
+                                                            text = "Key $displayKey • ${JellySyncClient.formatBPM(displayBpm)} BPM",
+                                                            fontSize = 11.sp,
+                                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -632,7 +764,7 @@ fun SetlistSidebar(
                         ) {
                             Icon(Icons.Default.Download, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Import .jellyset / Charts")
+                            Text("Import .jellypractice / .jellyset")
                         }
                     }
                 }

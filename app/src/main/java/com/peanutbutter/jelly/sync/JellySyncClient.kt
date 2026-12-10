@@ -18,16 +18,29 @@ import com.peanutbutter.jelly.chartkit.ChordProParser
 import com.peanutbutter.jelly.chartkit.JellySetlistBundle
 import com.peanutbutter.jelly.chartkit.PlainTextChartParser
 import com.peanutbutter.jelly.chartkit.SongChart
+import com.peanutbutter.jelly.practice.PracticeAudioEngine
+import com.peanutbutter.jelly.practice.PracticeAudioStore
+import com.peanutbutter.jelly.practice.PracticeDownloadState
+import com.peanutbutter.jelly.practice.PracticePrepareStatus
+import com.peanutbutter.jelly.practice.PracticeSetManifest
+import com.peanutbutter.jelly.practice.PracticeSongManifest
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.InputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -39,6 +52,7 @@ import okhttp3.WebSocketListener
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -147,8 +161,14 @@ data class JellyUiState(
     val liveBPM: Double = 0.0,
     val liveTimeSignature: String = "4/4",
     val activeDirectionalCue: String? = null,
+    val activePracticeSetlistId: String? = null,
+    val isPracticeMixerOpen: Boolean = false,
+    val practiceDownloadState: PracticeDownloadState = PracticeDownloadState.Idle,
     val settings: MusicianViewSettings = MusicianViewSettings(),
 ) {
+    val isPracticeModeActive: Boolean
+        get() = activePracticeSetlistId != null && stageSource != StageSource.Live
+
     val currentViewedSong: ChartSetlistSongSummary?
         get() = setlist?.songs?.getOrNull(viewedSongIndex)
 
@@ -169,6 +189,8 @@ class JellySyncClient(
     private val appContext = context.applicationContext
     private val store = OfflineChartStore(appContext)
     val libraryStore = LibraryStore(appContext)
+    val practiceStore = PracticeAudioStore(appContext)
+    val practiceEngine = PracticeAudioEngine(practiceStore)
     val cloudSync = CloudFolderSyncManager(appContext)
     val updateManager = AppUpdateManager(appContext)
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -189,6 +211,15 @@ class JellySyncClient(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val practiceHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 6
+        })
         .build()
 
     private val _uiState = MutableStateFlow(JellyUiState(settings = store.loadSettings()))
@@ -269,6 +300,192 @@ class JellySyncClient(
             )
             applySongMetadataDefaults()
         }
+        practiceEngine.onPlaybackUpdate = { time, playing ->
+            handlePracticePlaybackUpdate(time, playing)
+        }
+    }
+
+    private fun handlePracticePlaybackUpdate(time: Double, isPlaying: Boolean) {
+        val cur = _uiState.value
+        if (!cur.isPracticeModeActive) return
+        val song = cur.currentViewedSong ?: return
+
+        val curClock = _transportClock.value
+        val manifest = practiceEngine.loadedSongManifest.value
+        val speed = practiceEngine.mixState.value.playbackSpeed
+        val rawBpm = manifest?.bpm ?: song.bpm
+        val baseBPM = if (rawBpm > 20.0) rawBpm else song.bpm
+        val effectiveBPM = maxOf(20.0, baseBPM * speed)
+
+        val nextKey = if (manifest != null) {
+            manifest.keyChanges.lastOrNull { time + 0.02 >= it.time }?.effectiveKey ?: manifest.effectiveKey
+        } else {
+            cur.liveKey
+        }
+
+        val nextTSNum: Int
+        val nextTSDen: Int
+        if (manifest != null) {
+            val activeTS = manifest.timeSignatureChanges.lastOrNull { time + 0.02 >= it.time }
+            nextTSNum = (activeTS?.numerator ?: manifest.timeSignatureNumerator).coerceAtLeast(1)
+            nextTSDen = (activeTS?.denominator ?: manifest.timeSignatureDenominator).coerceAtLeast(1)
+        } else {
+            nextTSNum = liveTimeSignatureNumerator.coerceAtLeast(1)
+            nextTSDen = liveTimeSignatureDenominator.coerceAtLeast(1)
+        }
+        liveTimeSignatureNumerator = nextTSNum
+        liveTimeSignatureDenominator = nextTSDen
+        val nextTSString = "$nextTSNum/$nextTSDen"
+
+        val nextLooping = practiceEngine.isLoopingSection.value
+        val nextLoopMode = if (nextLooping) "infinite" else "none"
+        val nextLoopedId = practiceEngine.activeLoopSection.value?.id
+
+        val sections = song.sections
+        val activeIdx = sections.indexOfFirst { sec ->
+            val start = sec.startTime
+            val end = sec.endTime
+            start != null && end != null && time >= start && time < end
+        }
+        var nextActiveId = cur.activeSectionId
+        var nextNextId = cur.nextSectionId
+        if (activeIdx >= 0) {
+            nextActiveId = sections[activeIdx].id
+            nextNextId = sections.getOrNull(activeIdx + 1)?.id
+        } else {
+            val first = sections.firstOrNull()
+            if (first != null && time < (first.startTime ?: 0.0)) {
+                nextActiveId = null
+                nextNextId = first.id
+            }
+        }
+
+        if (cur.liveKey != nextKey ||
+            abs(cur.liveBPM - effectiveBPM) > 0.01 ||
+            cur.liveTimeSignature != nextTSString ||
+            cur.isLoopActive != nextLooping ||
+            cur.loopMode != nextLoopMode ||
+            cur.loopedSectionId != nextLoopedId ||
+            cur.activeSectionId != nextActiveId ||
+            cur.nextSectionId != nextNextId
+        ) {
+            _uiState.value = cur.copy(
+                liveKey = nextKey,
+                liveBPM = effectiveBPM,
+                liveTimeSignature = nextTSString,
+                isLoopActive = nextLooping,
+                loopMode = nextLoopMode,
+                loopedSectionId = nextLoopedId,
+                activeSectionId = nextActiveId,
+                nextSectionId = nextNextId,
+            )
+        }
+
+        val activeSection = if (activeIdx >= 0) sections[activeIdx] else null
+        val (newBar, newBeat) = computePracticeBarBeat(time, baseBPM, manifest, activeSection)
+        val nowNanos = System.nanoTime()
+        if (curClock.bar != newBar || curClock.beat != newBeat || curClock.isPlaying != isPlaying) {
+            if (curClock.bar != newBar || curClock.beat != newBeat) {
+                progressClock.lastBeatNanos = nowNanos
+            }
+            _transportClock.value = curClock.copy(
+                isPlaying = isPlaying,
+                bar = newBar,
+                beat = newBeat,
+            )
+        }
+        progressClock.bpm = effectiveBPM
+        progressClock.playbackRate = speed
+        progressClock.timeSignatureNumerator = nextTSNum
+        progressClock.timeSignatureDenominator = nextTSDen
+        if (!isPlaying ||
+            progressClock.songTimeAnchorNanos == 0L ||
+            abs(time - progressClock.currentEstimatedSongTime(nowNanos)) > 0.15
+        ) {
+            progressClock.syncTransportTime(time, nowNanos)
+        }
+        updateSectionBarProgress()
+    }
+
+    private fun computePracticeBarBeat(
+        time: Double,
+        baseBPM: Double,
+        manifest: PracticeSongManifest?,
+        activeSection: ArrangementSectionRef?,
+    ): Pair<Int, Int> {
+        val safeBPM = maxOf(20.0, baseBPM)
+        val initNum = (manifest?.timeSignatureNumerator ?: liveTimeSignatureNumerator).coerceAtLeast(1)
+        val initDen = (manifest?.timeSignatureDenominator ?: liveTimeSignatureDenominator).coerceAtLeast(1)
+        val sortedChanges = (manifest?.timeSignatureChanges ?: emptyList()).sortedBy { it.time }
+
+        var segStart = 0.0
+        var accumulatedBars = 0
+        var segNum = initNum
+        var segDen = initDen
+
+        for (change in sortedChanges) {
+            if (change.time <= segStart + 0.0001) {
+                segNum = change.numerator.coerceAtLeast(1)
+                segDen = change.denominator.coerceAtLeast(1)
+                continue
+            }
+            if (time + 0.02 < change.time) break
+            val beatSec = (60.0 / safeBPM) * (4.0 / segDen.toDouble())
+            val barSec = beatSec * segNum.toDouble()
+            if (barSec > 0.0) {
+                accumulatedBars += maxOf(0, ((change.time - segStart) / barSec).roundToInt())
+            }
+            segStart = change.time
+            segNum = change.numerator.coerceAtLeast(1)
+            segDen = change.denominator.coerceAtLeast(1)
+        }
+
+        val activeBeatSec = (60.0 / safeBPM) * (4.0 / segDen.toDouble())
+        val activeBarSec = activeBeatSec * segNum.toDouble()
+        if (activeBeatSec <= 0.0 || activeBarSec <= 0.0) return 1 to 1
+
+        val startBar = activeSection?.startBar
+        val secStart = activeSection?.startTime
+        if (startBar != null && startBar > 0 && secStart != null && secStart >= segStart - 0.05) {
+            val elapsedInSection = (time - secStart).coerceAtLeast(0.0)
+            val totalBeatsInSection = floor((elapsedInSection + 0.02) / activeBeatSec).toInt()
+            val barOffset = totalBeatsInSection / segNum
+            val beatInBar = (totalBeatsInSection % segNum) + 1
+            return (startBar + barOffset) to beatInBar
+        }
+
+        val elapsedInSeg = (time - segStart).coerceAtLeast(0.0)
+        val totalBeatsInSeg = floor((elapsedInSeg + 0.02) / activeBeatSec).toInt()
+        val barInSeg = totalBeatsInSeg / segNum
+        val beatInBar = (totalBeatsInSeg % segNum) + 1
+        return (accumulatedBars + barInSeg + 1) to beatInBar
+    }
+
+    private fun loadPracticeAudioForCurrentSongIfAvailable() {
+        val cur = _uiState.value
+        val setlistId = cur.activePracticeSetlistId
+        val song = cur.currentViewedSong
+        val manifest = if (cur.stageSource != StageSource.Live && setlistId != null) {
+            practiceStore.manifest(setlistId)
+        } else {
+            null
+        }
+        val songManifest = if (song != null) manifest?.songManifest(song.songId, song.title) else null
+        if (setlistId == null || song == null || songManifest == null) {
+            practiceEngine.stopAndUnload()
+            return
+        }
+        practiceEngine.loadSong(setlistId = setlistId, manifest = songManifest, sections = song.sections)
+    }
+
+    fun setPracticeMixerOpen(open: Boolean) {
+        if (_uiState.value.isPracticeMixerOpen != open) {
+            _uiState.value = _uiState.value.copy(isPracticeMixerOpen = open)
+        }
+    }
+
+    fun togglePracticeMixer() {
+        setPracticeMixerOpen(!_uiState.value.isPracticeMixerOpen)
     }
 
     fun songHasChart(song: ChartSetlistSongSummary, state: JellyUiState = _uiState.value): Boolean =
@@ -478,7 +695,18 @@ class JellySyncClient(
         }
     }
 
+    fun exitPracticeMode() {
+        practiceEngine.stopAndUnload()
+        progressClock.playbackRate = 1.0
+        _uiState.value = _uiState.value.copy(
+            activePracticeSetlistId = null,
+            isPracticeMixerOpen = false,
+        )
+    }
+
     fun connect(host: String, port: Int, displayName: String? = null, passcode: String? = null) {
+        exitPracticeMode()
+        _uiState.value = _uiState.value.copy(stageSource = StageSource.Live)
         disconnect(clearReconnect = true)
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) {
@@ -542,11 +770,19 @@ class JellySyncClient(
             )
         }
         applySongMetadataDefaults()
+        if (_uiState.value.isPracticeModeActive) {
+            loadPracticeAudioForCurrentSongIfAvailable()
+        }
     }
 
     fun returnToLive() {
+        practiceEngine.stopAndUnload()
+        progressClock.playbackRate = 1.0
         predictiveNextSongId = null
-        val cur = _uiState.value
+        val cur = _uiState.value.copy(
+            activePracticeSetlistId = null,
+            isPracticeMixerOpen = false,
+        )
         val activeSetlist = if (cur.stageSource != StageSource.Live && cur.liveSessionSetlist != null) {
             cur.liveSessionSetlist
         } else {
@@ -577,31 +813,52 @@ class JellySyncClient(
     }
 
     fun openLibrarySong(entry: LibrarySongEntry) {
+        practiceEngine.stopAndUnload()
         val payload = libraryStore.buildSingleSongPayload(entry)
-        applyBuiltPayload(payload, StageSource.LibrarySong(entry.id), initialIndex = 0)
+        applyBuiltPayload(payload, StageSource.LibrarySong(entry.id), initialIndex = 0, practiceSetlistId = null)
     }
 
     fun openLocalSetlist(setlist: LocalSetlist, initialIndex: Int = 0) {
-        val payload = libraryStore.buildSetlistPayload(setlist)
-        applyBuiltPayload(payload, StageSource.LocalSet(setlist.id), initialIndex = initialIndex)
+        val hasPractice = practiceStore.hasPracticeAudio(setlist.id)
+        val practiceManifest = if (hasPractice) practiceStore.manifest(setlist.id) else null
+        val payload = libraryStore.buildSetlistPayload(setlist, practiceManifest)
+        applyBuiltPayload(
+            payload = payload,
+            source = StageSource.LocalSet(setlist.id),
+            initialIndex = initialIndex,
+            practiceSetlistId = if (hasPractice) setlist.id else null,
+        )
+        if (hasPractice) {
+            loadPracticeAudioForCurrentSongIfAvailable()
+        } else {
+            practiceEngine.stopAndUnload()
+        }
     }
 
     fun openCloudSetlist(entry: JellyCloudSetlistIndexEntry) {
+        practiceEngine.stopAndUnload()
         scope.launch {
             val bundle = cloudSync.loadCloudBundle(entry) ?: return@launch
             val saved = libraryStore.importBundle(bundle)
             val payload = libraryStore.buildSetlistPayload(saved)
-            applyBuiltPayload(payload, StageSource.CloudSet(entry.setlistId), initialIndex = 0)
+            applyBuiltPayload(payload, StageSource.CloudSet(entry.setlistId), initialIndex = 0, practiceSetlistId = null)
         }
     }
 
-    private fun applyBuiltPayload(payload: BuiltSetlistPayload, source: StageSource, initialIndex: Int) {
+    private fun applyBuiltPayload(
+        payload: BuiltSetlistPayload,
+        source: StageSource,
+        initialIndex: Int,
+        practiceSetlistId: String?,
+    ) {
         predictiveNextSongId = null
         stopLocalClock()
         val cur = _uiState.value
         val clampedIdx = if (payload.response.songs.isEmpty()) 0 else initialIndex.coerceIn(0, payload.response.songs.lastIndex)
         _uiState.value = cur.copy(
             stageSource = source,
+            activePracticeSetlistId = practiceSetlistId,
+            isPracticeMixerOpen = if (practiceSetlistId == null) false else cur.isPracticeMixerOpen,
             setlist = payload.response,
             chartsBySongId = cur.chartsBySongId + payload.charts,
             pdfFilesBySongId = cur.pdfFilesBySongId + payload.pdfFiles,
@@ -662,14 +919,223 @@ class JellySyncClient(
         )
     }
 
+    fun importPracticeArchiveStream(inputStream: InputStream): String {
+        val (bundle, manifest) = practiceStore.importJellyPracticeArchive(inputStream)
+        val savedSet = libraryStore.importBundle(
+            bundle = bundle,
+            preservingSetlistId = manifest.setlistId,
+            practiceManifest = manifest,
+        )
+        openLocalSetlist(savedSet, initialIndex = 0)
+        return "Imported practice set \"${savedSet.name}\""
+    }
+
     fun importFilesToLibrary(files: List<Pair<String, ByteArray>>): String {
-        val result = libraryStore.importFiles(files)
-        if (result.importedSetlist != null) {
-            openLocalSetlist(result.importedSetlist, initialIndex = 0)
-        } else if (result.importedSongs.isNotEmpty()) {
-            openLibrarySong(result.importedSongs.first())
+        val practiceFiles = files.filter { it.first.substringAfterLast('.', "").equals("jellypractice", ignoreCase = true) }
+        val otherFiles = files.filterNot { it.first.substringAfterLast('.', "").equals("jellypractice", ignoreCase = true) }
+
+        var lastSummary = ""
+        for ((_, bytes) in practiceFiles) {
+            val (bundle, manifest) = practiceStore.importJellyPracticeArchive(bytes)
+            val savedSet = libraryStore.importBundle(
+                bundle = bundle,
+                preservingSetlistId = manifest.setlistId,
+                practiceManifest = manifest,
+            )
+            openLocalSetlist(savedSet, initialIndex = 0)
+            lastSummary = "Imported practice set \"${savedSet.name}\""
         }
-        return result.summaryMessage
+
+        if (otherFiles.isNotEmpty()) {
+            val result = libraryStore.importFiles(otherFiles)
+            if (result.importedSetlist != null) {
+                openLocalSetlist(result.importedSetlist, initialIndex = 0)
+            } else if (result.importedSongs.isNotEmpty()) {
+                openLibrarySong(result.importedSongs.first())
+            }
+            lastSummary = result.summaryMessage
+        }
+        return lastSummary.ifEmpty { "Nothing imported" }
+    }
+
+    fun downloadCurrentLiveSetForPractice() {
+        val cur = _uiState.value
+        val sourceSet = cur.liveSessionSetlist ?: cur.setlist
+        if (!cur.connectionState.isConnected || sourceSet == null) {
+            _uiState.value = cur.copy(practiceDownloadState = PracticeDownloadState.Failed("Connect to PeanutButter first."))
+            return
+        }
+        if (cur.practiceDownloadState.isActive) return
+
+        _uiState.value = cur.copy(practiceDownloadState = PracticeDownloadState.Preparing("Preparing stems on PeanutButter…"))
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val baseReq = makeHttpRequest("/api/charts/practice/prepare") ?: run {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed("Invalid host configuration."))
+                    }
+                    return@launch
+                }
+                val prepReq = baseReq.newBuilder().post(ByteArray(0).toRequestBody(null)).build()
+                val (prepCode, prepBody) = httpClient.newCall(prepReq).execute().use { resp ->
+                    resp.code to (resp.body?.string() ?: "")
+                }
+                if (prepCode != 200) {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed("PeanutButter does not support Practice export yet."))
+                    }
+                    return@launch
+                }
+
+                var status = json.decodeFromString<PracticePrepareStatus>(prepBody)
+                var prepPolls = 0
+                while ((status.status == "preparing" || status.status == "idle") && prepPolls < 600) {
+                    prepPolls++
+                    val msg = if (status.status == "idle" || status.totalSongs == 0) {
+                        "Preparing stems on PeanutButter…"
+                    } else {
+                        val label = status.currentSongTitle ?: "song ${status.completedSongs + 1}/${maxOf(1, status.totalSongs)}"
+                        "Baking $label (${status.completedSongs}/${maxOf(1, status.totalSongs)})…"
+                    }
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Preparing(msg))
+                    }
+                    delay(750L)
+                    val pollReq = (makeHttpRequest("/api/charts/practice/prepare") ?: break).newBuilder()
+                        .post(ByteArray(0).toRequestBody(null))
+                        .build()
+                    val pollBody = httpClient.newCall(pollReq).execute().use { it.body?.string() ?: "" }
+                    if (pollBody.isNotEmpty()) {
+                        status = json.decodeFromString(pollBody)
+                    }
+                }
+
+                if (status.status == "error") {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed(status.errorMessage ?: "Failed to bake stems."))
+                    }
+                    return@launch
+                }
+
+                val manReq = makeHttpRequest("/api/charts/practice/manifest") ?: return@launch
+                var manifest: PracticeSetManifest? = null
+                for (attempt in 0 until 600) {
+                    val (code, body) = httpClient.newCall(manReq).execute().use { resp ->
+                        resp.code to (resp.body?.string() ?: "")
+                    }
+                    if (code == 200) {
+                        manifest = json.decodeFromString<PracticeSetManifest>(body)
+                        break
+                    } else if (code == 202) {
+                        val accepted = runCatching { json.decodeFromString<PracticePrepareStatus>(body) }.getOrNull()
+                        if (accepted != null) {
+                            if (accepted.status == "error") {
+                                withContext(Dispatchers.Main) {
+                                    _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed(accepted.errorMessage ?: "Failed to bake stems."))
+                                }
+                                return@launch
+                            }
+                            val msg = if (accepted.totalSongs > 0) {
+                                val label = accepted.currentSongTitle ?: "song ${accepted.completedSongs + 1}/${maxOf(1, accepted.totalSongs)}"
+                                "Baking $label (${accepted.completedSongs}/${maxOf(1, accepted.totalSongs)})…"
+                            } else {
+                                "Preparing stems on PeanutButter…"
+                            }
+                            withContext(Dispatchers.Main) {
+                                _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Preparing(msg))
+                            }
+                        }
+                        delay(750L)
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed("Could not fetch practice manifest (HTTP $code)."))
+                        }
+                        return@launch
+                    }
+                }
+
+                val resolvedManifest = manifest ?: run {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(practiceDownloadState = PracticeDownloadState.Failed("Timed out waiting for practice manifest."))
+                    }
+                    return@launch
+                }
+
+                val stemTasks = resolvedManifest.songs.flatMap { song ->
+                    song.stems.map { stem -> song to stem }
+                }
+                val totalStems = maxOf(1, stemTasks.size)
+                val completedStems = AtomicInteger(0)
+                val semaphore = Semaphore(4)
+
+                withContext(Dispatchers.Main) {
+                    _uiState.value = _uiState.value.copy(
+                        practiceDownloadState = PracticeDownloadState.Downloading(0f, "Downloading $totalStems stems…")
+                    )
+                }
+
+                coroutineScope {
+                    stemTasks.map { (song, stem) ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                val existing = practiceStore.stemFile(resolvedManifest.setlistId, song.songId, stem.id)
+                                val expectedSize = stem.fileSizeBytes
+                                val alreadyCached = expectedSize != null && expectedSize > 0L && existing.exists() && existing.length() == expectedSize
+                                if (!alreadyCached) {
+                                    val stemReq = makeHttpRequest("/api/charts/practice/song/${song.songId}/stem/${stem.id}")
+                                    if (stemReq != null) {
+                                        practiceHttpClient.newCall(stemReq).execute().use { resp ->
+                                            if (resp.code == 200) {
+                                                val stream = resp.body?.byteStream()
+                                                if (stream != null) {
+                                                    practiceStore.saveStemStream(stream, resolvedManifest.setlistId, song.songId, stem.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                val done = completedStems.incrementAndGet()
+                                val prog = done.toFloat() / totalStems.toFloat()
+                                val detail = "Downloading ${song.title} — ${stem.name} ($done/$totalStems)"
+                                withContext(Dispatchers.Main) {
+                                    _uiState.value = _uiState.value.copy(
+                                        practiceDownloadState = PracticeDownloadState.Downloading(prog, detail)
+                                    )
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+
+                practiceStore.saveManifest(resolvedManifest)
+
+                withContext(Dispatchers.Main) {
+                    val latest = _uiState.value
+                    libraryStore.saveSetlistFromLive(
+                        setlist = sourceSet,
+                        chartsBySongId = latest.chartsBySongId,
+                        pdfFilesBySongId = latest.pdfFilesBySongId,
+                        musicXmlBySongId = latest.musicXmlBySongId,
+                        variantChartsById = latest.variantChartsById,
+                        variantPdfFilesById = latest.variantPdfFilesById,
+                        variantMusicXmlById = latest.variantMusicXmlById,
+                        setlistIdOverride = resolvedManifest.setlistId,
+                        setlistNameOverride = resolvedManifest.setlistName,
+                        practiceManifest = resolvedManifest,
+                    )
+                    _uiState.value = _uiState.value.copy(
+                        practiceDownloadState = PracticeDownloadState.Completed("Saved \"${resolvedManifest.setlistName}\" for Practice!")
+                    )
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _uiState.value = _uiState.value.copy(
+                        practiceDownloadState = PracticeDownloadState.Failed(e.localizedMessage ?: "Practice download failed.")
+                    )
+                }
+            }
+        }
     }
 
     fun clearLiveCache() {
@@ -718,6 +1184,7 @@ class JellySyncClient(
             [Outro]
             [G]   [C]   [D]   [G]
         """.trimIndent()
+        exitPracticeMode()
         disconnect(clearReconnect = true)
         val chart = ChordProParser.parse(demoChordPro, defaultTitle = "Amazing Grace (Demo)", defaultKey = "G")
         val sections = chart.sections.map {
@@ -744,6 +1211,7 @@ class JellySyncClient(
             songs = listOf(summary),
         )
         _uiState.value = _uiState.value.copy(
+            stageSource = StageSource.Live,
             setlist = response,
             chartsBySongId = _uiState.value.chartsBySongId + (chart.id to chart),
             liveSongIndex = 0,
@@ -823,6 +1291,7 @@ class JellySyncClient(
         store.saveCachedChart(chart, chart.id)
         store.saveCachedSetlist(response)
         _uiState.value = _uiState.value.copy(
+            stageSource = StageSource.Live,
             setlist = response,
             chartsBySongId = _uiState.value.chartsBySongId + (chart.id to chart),
             liveSongIndex = 0,
@@ -1461,7 +1930,7 @@ class JellySyncClient(
         val secId = state.activeSectionId
         val sec = if (secId != null) song?.sections?.firstOrNull { it.id == secId } else null
 
-        if (!curClock.isPlaying || !state.isFollowingLive || state.stageSource != StageSource.Live || song == null || sec == null) {
+        if (!curClock.isPlaying || (!state.isFollowingLive && !state.isPracticeModeActive) || (state.stageSource != StageSource.Live && !state.isPracticeModeActive) || song == null || sec == null) {
             progressClock.activeSectionStartTime = null
             progressClock.activeSectionDuration = null
             if (curClock.sectionBar != 0 || curClock.sectionTotalBars != 0) {
@@ -1501,7 +1970,10 @@ class JellySyncClient(
 
             totalBars = maxOf(1, ((end - start) / barSec).roundToInt())
             val anchor = clockAnchor
-            if (anchor != null && anchor.songId == song.songId) {
+            if (state.isPracticeModeActive) {
+                val elapsedInSection = (practiceEngine.playhead.currentTime - start).coerceAtLeast(0.0)
+                currentSecBar = (kotlin.math.floor((elapsedInSection + 0.08) / barSec).toInt() + 1).coerceIn(1, totalBars)
+            } else if (anchor != null && anchor.songId == song.songId) {
                 val elapsedSec = ((System.nanoTime() - anchor.receivedAtNanos).coerceAtLeast(0L)) / 1_000_000_000.0
                 val estimatedTime = anchor.currentTime + elapsedSec
                 val elapsedInSection = (estimatedTime - start).coerceAtLeast(0.0)
