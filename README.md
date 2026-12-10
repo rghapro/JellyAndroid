@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="Jelly for Android App Icon" width="128" height="128" />
+  <img src="docs/icon-rounded.png" alt="Jelly for Android App Icon" width="128" height="128" />
 </p>
 
 <h1 align="center">Jelly for Android</h1>
