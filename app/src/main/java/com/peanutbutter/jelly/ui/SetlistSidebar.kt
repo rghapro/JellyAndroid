@@ -1,5 +1,6 @@
 package com.peanutbutter.jelly.ui
 
+import android.content.Intent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,9 +32,11 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -66,6 +69,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.peanutbutter.jelly.sync.CloudFolderSyncManager
+import com.peanutbutter.jelly.sync.JellyCloudSetlistIndexEntry
 import com.peanutbutter.jelly.sync.JellyConnectionState
 import com.peanutbutter.jelly.practice.PracticeDownloadState
 import com.peanutbutter.jelly.sync.JellySyncClient
@@ -75,11 +80,19 @@ import com.peanutbutter.jelly.sync.LocalSetlist
 import com.peanutbutter.jelly.sync.LocalSetlistItem
 import com.peanutbutter.jelly.sync.StageSource
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class SidebarTab(val label: String) {
     LIVE("Live"),
     SETS("Sets"),
     LIBRARY("Library"),
+}
+
+private enum class SetlistTimeFilter {
+    UPCOMING,
+    PAST,
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -93,18 +106,28 @@ fun SetlistSidebar(
     onSongSelected: () -> Unit = {},
 ) {
     var selectedTab by remember { mutableStateOf(SidebarTab.LIVE) }
+    var setlistTimeFilter by remember { mutableStateOf(SetlistTimeFilter.UPCOMING) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var isCreatingNewSet by remember { mutableStateOf(false) }
     var pendingSongForNewSet by remember { mutableStateOf<LibrarySongEntry?>(null) }
     var editingSetlist by remember { mutableStateOf<LocalSetlist?>(null) }
     var isClearCacheConfirmOpen by remember { mutableStateOf(false) }
+    var isGDriveLinkDialogOpen by remember { mutableStateOf(false) }
+    var gdriveLinkInput by remember { mutableStateOf("") }
+    var gdriveLinkError by remember { mutableStateOf<String?>(null) }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     val librarySongs by syncClient.libraryStore.songs.collectAsState()
     val customSetlists by syncClient.libraryStore.setlists.collectAsState()
     val practiceSetIds by syncClient.practiceStore.availableSetlistIds.collectAsState()
     val cloudLinked by syncClient.cloudSync.isLinked.collectAsState()
     val cloudFolderName by syncClient.cloudSync.folderName.collectAsState()
+    val isGoogleDriveLinked by syncClient.cloudSync.isGoogleDriveLinked.collectAsState()
+    val googleDriveJoinUrl by syncClient.cloudSync.googleDriveJoinUrl.collectAsState()
     val cloudSetlists by syncClient.cloudSync.cloudSetlists.collectAsState()
+    val cloudPracticeBundles by syncClient.cloudSync.cloudPracticeBundles.collectAsState()
+    val downloadingPracticeId by syncClient.cloudSync.downloadingPracticeId.collectAsState()
+    val practiceDownloadProgress by syncClient.cloudSync.practiceDownloadProgress.collectAsState()
     val cloudSyncing by syncClient.cloudSync.isSyncing.collectAsState()
     val cloudError by syncClient.cloudSync.lastError.collectAsState()
     val scope = rememberCoroutineScope()
@@ -494,13 +517,75 @@ fun SetlistSidebar(
             }
 
             SidebarTab.SETS -> {
+                val dateFmt = remember { SimpleDateFormat("MMM d, yyyy", Locale.getDefault()) }
+                val cloudEffectiveMillis = remember(cloudSetlists) {
+                    cloudSetlists.associate { entry ->
+                        entry.setlistId to CloudFolderSyncManager.effectiveSetlistDateMillis(
+                            scheduledDateIso = entry.scheduledDate,
+                            setlistName = entry.setlistName,
+                            fallbackMillis = CloudFolderSyncManager.parseIsoDateMillis(entry.updatedAt) ?: System.currentTimeMillis(),
+                        )
+                    }
+                }
+                val localEffectiveMillis = remember(customSetlists) {
+                    customSetlists.associate { setlist ->
+                        setlist.id to (setlist.scheduledDateMs ?: CloudFolderSyncManager.effectiveSetlistDateMillis(
+                            scheduledDateIso = null,
+                            setlistName = setlist.name,
+                            fallbackMillis = setlist.updatedAtMs,
+                        ))
+                    }
+                }
+                val upcomingCloud = remember(cloudSetlists, cloudEffectiveMillis) {
+                    cloudSetlists.filter { CloudFolderSyncManager.isUpcoming(cloudEffectiveMillis[it.setlistId] ?: 0L) }
+                        .sortedBy { cloudEffectiveMillis[it.setlistId] ?: 0L }
+                }
+                val pastCloud = remember(cloudSetlists, cloudEffectiveMillis) {
+                    cloudSetlists.filter { !CloudFolderSyncManager.isUpcoming(cloudEffectiveMillis[it.setlistId] ?: 0L) }
+                        .sortedByDescending { cloudEffectiveMillis[it.setlistId] ?: 0L }
+                }
+                val upcomingLocal = remember(customSetlists, localEffectiveMillis) {
+                    customSetlists.filter { CloudFolderSyncManager.isUpcoming(localEffectiveMillis[it.id] ?: 0L) }
+                        .sortedBy { localEffectiveMillis[it.id] ?: 0L }
+                }
+                val pastLocal = remember(customSetlists, localEffectiveMillis) {
+                    customSetlists.filter { !CloudFolderSyncManager.isUpcoming(localEffectiveMillis[it.id] ?: 0L) }
+                        .sortedByDescending { localEffectiveMillis[it.id] ?: 0L }
+                }
+                val upcomingTotal = upcomingCloud.size + upcomingLocal.size
+                val pastTotal = pastCloud.size + pastLocal.size
+                val displayedCloud = if (setlistTimeFilter == SetlistTimeFilter.UPCOMING) upcomingCloud else pastCloud
+                val displayedLocal = if (setlistTimeFilter == SetlistTimeFilter.UPCOMING) upcomingLocal else pastLocal
+
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     item {
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp),
+                        ) {
+                            SegmentedButton(
+                                selected = setlistTimeFilter == SetlistTimeFilter.UPCOMING,
+                                onClick = { setlistTimeFilter = SetlistTimeFilter.UPCOMING },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            ) {
+                                Text("Upcoming ($upcomingTotal)", fontSize = 12.sp, maxLines = 1)
+                            }
+                            SegmentedButton(
+                                selected = setlistTimeFilter == SetlistTimeFilter.PAST,
+                                onClick = { setlistTimeFilter = SetlistTimeFilter.PAST },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            ) {
+                                Text("Past ($pastTotal)", fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                    item {
                         Text(
-                            "CLOUD FOLDER SYNC",
+                            "CLOUD SETS",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
@@ -508,13 +593,26 @@ fun SetlistSidebar(
                     }
                     item {
                         if (!cloudLinked) {
-                            OutlinedButton(
-                                onClick = onLinkCloudFolder,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null)
-                                Spacer(Modifier.width(6.dp))
-                                Text("Link Cloud / Local Folder")
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        gdriveLinkError = null
+                                        isGDriveLinkDialogOpen = true
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Default.Link, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Link Google Drive Folder")
+                                }
+                                OutlinedButton(
+                                    onClick = onLinkCloudFolder,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Link Cloud / Local Folder")
+                                }
                             }
                         } else {
                             Column(
@@ -538,8 +636,22 @@ fun SetlistSidebar(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    if (isGoogleDriveLinked && googleDriveJoinUrl != null) {
+                                        IconButton(
+                                            onClick = {
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, googleDriveJoinUrl)
+                                                }
+                                                context.startActivity(Intent.createChooser(sendIntent, "Share Jelly Join Link"))
+                                            },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(Icons.Default.Share, contentDescription = "Share Join Link", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
                                     IconButton(
-                                        onClick = { scope.launch { syncClient.cloudSync.syncNow() } },
+                                        onClick = { scope.launch { syncClient.cloudSync.syncNow(forceRefresh = true) } },
                                         enabled = !cloudSyncing,
                                         modifier = Modifier.size(28.dp),
                                     ) {
@@ -559,8 +671,12 @@ fun SetlistSidebar(
                         }
                     }
 
-                    if (cloudLinked && cloudSetlists.isNotEmpty()) {
-                        items(cloudSetlists, key = { "cloud_${it.setlistId}" }) { entry ->
+                    if (cloudLinked && displayedCloud.isNotEmpty()) {
+                        items(displayedCloud, key = { "cloud_${it.setlistId}" }) { entry ->
+                            val matchingPractice = remember(entry, cloudPracticeBundles) {
+                                syncClient.cloudSync.matchingPracticeBundle(entry)
+                            }
+                            val hasPractice = entry.setlistId in practiceSetIds
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -575,9 +691,116 @@ fun SetlistSidebar(
                                 Icon(Icons.Default.Cloud, contentDescription = null, tint = Color(0xFF29B6F6), modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(entry.setlistName, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (entry.songCount > 0) {
-                                        Text("${entry.songCount} songs", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            entry.setlistName,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (hasPractice) {
+                                            Text(
+                                                "PRACTICE",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFF40D9FF),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0xFF40D9FF).copy(alpha = 0.16f))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                    val effDateStr = dateFmt.format(Date(cloudEffectiveMillis[entry.setlistId] ?: System.currentTimeMillis()))
+                                    val sub = if (entry.songCount > 0) "$effDateStr • ${entry.songCount} songs" else effDateStr
+                                    Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                                }
+                                if (matchingPractice != null && !hasPractice) {
+                                    Spacer(Modifier.width(6.dp))
+                                    if (downloadingPracticeId == matchingPractice.id) {
+                                        val pct = ((practiceDownloadProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                                        Text(
+                                            "$pct%",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF40D9FF),
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    } else {
+                                        val sizeLabel = matchingPractice.sizeBytes?.takeIf { it > 0L }?.let {
+                                            "${(it / (1024.0 * 1024.0)).toInt().coerceAtLeast(1)} MB"
+                                        } ?: "Stems"
+                                        TextButton(
+                                            enabled = downloadingPracticeId == null,
+                                            onClick = {
+                                                scope.launch {
+                                                    runCatching {
+                                                        syncClient.cloudSync.downloadCloudPracticeBundle(matchingPractice) { stream ->
+                                                            syncClient.importPracticeArchiveStream(stream)
+                                                        }
+                                                    }.onSuccess {
+                                                        statusBanner = "Downloaded \"${matchingPractice.displayName}\" stems"
+                                                    }.onFailure { err ->
+                                                        statusBanner = err.localizedMessage ?: "Practice download failed"
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Icon(Icons.Default.Download, contentDescription = "Download Stems", modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(sizeLabel, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (cloudLinked && cloudPracticeBundles.isNotEmpty()) {
+                        val matchedIds = cloudSetlists.mapNotNull { syncClient.cloudSync.matchingPracticeBundle(it)?.id }.toSet()
+                        val unmatched = cloudPracticeBundles.filter { it.id !in matchedIds }
+                        if (unmatched.isNotEmpty()) {
+                            items(unmatched, key = { "practice_${it.id}" }) { bundle ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = Color(0xFF40D9FF), modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(bundle.displayName, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val sizeLabel = bundle.sizeBytes?.takeIf { it > 0L }?.let {
+                                            "Practice Stems • ${(it / (1024.0 * 1024.0)).toInt().coerceAtLeast(1)} MB"
+                                        } ?: "Practice Stems"
+                                        Text(sizeLabel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                                    }
+                                    if (downloadingPracticeId == bundle.id) {
+                                        val pct = ((practiceDownloadProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                                        Text("$pct%", fontSize = 11.sp, color = Color(0xFF40D9FF), fontWeight = FontWeight.SemiBold)
+                                    } else {
+                                        TextButton(
+                                            enabled = downloadingPracticeId == null,
+                                            onClick = {
+                                                scope.launch {
+                                                    runCatching {
+                                                        syncClient.cloudSync.downloadCloudPracticeBundle(bundle) { stream ->
+                                                            syncClient.importPracticeArchiveStream(stream)
+                                                        }
+                                                    }.onSuccess {
+                                                        statusBanner = "Downloaded \"${bundle.displayName}\" stems"
+                                                    }.onFailure { err ->
+                                                        statusBanner = err.localizedMessage ?: "Practice download failed"
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Icon(Icons.Default.Download, contentDescription = "Download Stems", modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Stems", fontSize = 11.sp)
+                                        }
                                     }
                                 }
                             }
@@ -586,39 +809,28 @@ fun SetlistSidebar(
 
                     item {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "CUSTOM SETS",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
-                            )
-                            IconButton(
-                                onClick = {
-                                    pendingSongForNewSet = null
-                                    isCreatingNewSet = true
-                                },
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = "New Set", modifier = Modifier.size(18.dp))
-                            }
-                        }
+                        Text(
+                            "LOCAL SETS",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                        )
                     }
 
-                    if (customSetlists.isEmpty()) {
+                    if (displayedLocal.isEmpty()) {
                         item {
                             Text(
-                                "No custom sets yet. Tap + to build one or import a .jellyset.",
+                                text = if (customSetlists.isEmpty()) {
+                                    "No local sets yet. Tap New Set or import a .jellyset."
+                                } else {
+                                    "No ${if (setlistTimeFilter == SetlistTimeFilter.UPCOMING) "upcoming" else "past"} local sets."
+                                },
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                             )
                         }
                     } else {
-                        items(customSetlists, key = { it.id }) { setlist ->
+                        items(displayedLocal, key = { it.id }) { setlist ->
                             val isActive = (uiState.stageSource as? StageSource.LocalSet)?.id == setlist.id
                             val hasPractice = setlist.id in practiceSetIds
                             val practiceManifest = remember(setlist.id, hasPractice) {
@@ -757,6 +969,18 @@ fun SetlistSidebar(
                     }
 
                     item {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                pendingSongForNewSet = null
+                                isCreatingNewSet = true
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("New Set")
+                        }
                         Spacer(Modifier.height(6.dp))
                         OutlinedButton(
                             onClick = onImportOffline,
@@ -934,6 +1158,56 @@ fun SetlistSidebar(
             },
             dismissButton = {
                 TextButton(onClick = { isClearCacheConfirmOpen = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (isGDriveLinkDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { isGDriveLinkDialogOpen = false },
+            title = { Text("Link Google Drive") },
+            text = {
+                ConfigureDialogSystemBars(uiState.settings.darkStageTheme)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Share your Jelly folder in Google Drive as \"Anyone with the link → Viewer\", then paste the folder URL or Join Link below.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                    )
+                    OutlinedTextField(
+                        value = gdriveLinkInput,
+                        onValueChange = {
+                            gdriveLinkInput = it
+                            gdriveLinkError = null
+                        },
+                        placeholder = { Text("https://drive.google.com/drive/folders/...", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    gdriveLinkError?.let { err ->
+                        Text(err, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = gdriveLinkInput.isNotBlank(),
+                    onClick = {
+                        if (syncClient.cloudSync.linkGoogleDriveFolder(gdriveLinkInput)) {
+                            gdriveLinkInput = ""
+                            gdriveLinkError = null
+                            isGDriveLinkDialogOpen = false
+                            scope.launch { syncClient.cloudSync.syncNow(forceRefresh = true) }
+                        } else {
+                            gdriveLinkError = syncClient.cloudSync.lastError.value ?: "Invalid Google Drive folder link."
+                        }
+                    },
+                ) {
+                    Text("Link")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { isGDriveLinkDialogOpen = false }) { Text("Cancel") }
             },
         )
     }

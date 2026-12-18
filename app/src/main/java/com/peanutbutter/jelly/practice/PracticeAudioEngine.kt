@@ -93,10 +93,13 @@ private class StreamingAacStemBuffer(
     private var decoderNextFrame = 0L
     private var isEOF = false
 
-    private var loopHeadStartFrame = -1L
-    private var loopHeadCount = 0
-    private var loopHeadL = FloatArray(0)
-    private var loopHeadR = FloatArray(0)
+    private var loopBufStartFrame = -1L
+    private var loopBufTargetLen = 0
+    private var loopBufFirstCaptured = Int.MAX_VALUE
+    private var loopBufLastCaptured = 0
+    private var loopBufCoversFullSection = false
+    private var loopBufL = ShortArray(0)
+    private var loopBufR = ShortArray(0)
 
     private val ringLock = Any()
     private val codecLock = Any()
@@ -170,27 +173,95 @@ private class StreamingAacStemBuffer(
         synchronized(ringLock) {
             isEOF = true
             availableFrames = 0
-            loopHeadStartFrame = -1L
-            loopHeadCount = 0
-            loopHeadL = FloatArray(0)
-            loopHeadR = FloatArray(0)
+            clearLoopBufferLocked()
         }
         synchronized(codecLock) {
             closeDecoderLocked()
         }
     }
 
+    private fun clearLoopBufferLocked() {
+        loopBufStartFrame = -1L
+        loopBufTargetLen = 0
+        loopBufFirstCaptured = Int.MAX_VALUE
+        loopBufLastCaptured = 0
+        loopBufCoversFullSection = false
+        loopBufL = ShortArray(0)
+        loopBufR = ShortArray(0)
+    }
+
     fun clearLoopHead() {
         synchronized(ringLock) {
-            loopHeadStartFrame = -1L
-            loopHeadCount = 0
-            loopHeadL = FloatArray(0)
-            loopHeadR = FloatArray(0)
+            clearLoopBufferLocked()
         }
     }
 
+    fun bufferedFrames(): Int = synchronized(ringLock) {
+        if (isEOF) Int.MAX_VALUE else availableFrames
+    }
+
     fun hasLoopHead(startFrame: Long): Boolean = synchronized(ringLock) {
-        loopHeadStartFrame == startFrame && loopHeadCount > 0
+        loopBufStartFrame == startFrame && loopBufTargetLen > 0 && loopBufFirstCaptured == 0 && loopBufLastCaptured > 0
+    }
+
+    fun hasFullLoopBuffer(startFrame: Long): Boolean = synchronized(ringLock) {
+        loopBufStartFrame == startFrame && loopBufCoversFullSection && loopBufTargetLen > 0
+    }
+
+    fun missingPrefixFrames(startFrame: Long): Int = synchronized(ringLock) {
+        if (loopBufStartFrame != startFrame || loopBufTargetLen <= 0) 0
+        else min(loopBufFirstCaptured, loopBufTargetLen)
+    }
+
+    fun setCaptureWindow(startFrame: Long, lengthFrames: Int) {
+        synchronized(ringLock) {
+            if (lengthFrames <= 0) {
+                clearLoopBufferLocked()
+                return
+            }
+            if (loopBufStartFrame == startFrame && loopBufTargetLen == lengthFrames) return
+
+            val newL = ShortArray(lengthFrames)
+            val newR = ShortArray(lengthFrames)
+            loopBufStartFrame = startFrame
+            loopBufTargetLen = lengthFrames
+            loopBufFirstCaptured = lengthFrames
+            loopBufLastCaptured = 0
+            loopBufCoversFullSection = false
+            loopBufL = newL
+            loopBufR = newR
+
+            if (availableFrames > 0) {
+                var idx = readIndex
+                for (i in 0 until availableFrames) {
+                    val songPos = bufferStartFrame + i.toLong()
+                    val rel = (songPos - startFrame).toInt()
+                    if (rel in 0 until lengthFrames) {
+                        newL[rel] = (ringL[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                        newR[rel] = (ringR[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    }
+                    idx++
+                    if (idx >= capacity) idx = 0
+                }
+                updateCaptureBoundsLocked(bufferStartFrame, availableFrames)
+            }
+        }
+    }
+
+    private fun updateCaptureBoundsLocked(chunkStart: Long, chunkLen: Int) {
+        if (loopBufTargetLen <= 0 || chunkLen <= 0) return
+        val winStart = loopBufStartFrame
+        val winEnd = winStart + loopBufTargetLen.toLong()
+        val ovStart = max(winStart, chunkStart)
+        val ovEnd = min(winEnd, chunkStart + chunkLen.toLong())
+        if (ovEnd <= ovStart) return
+        val relStart = (ovStart - winStart).toInt()
+        val relEnd = (ovEnd - winStart).toInt()
+        if (relStart < loopBufFirstCaptured) loopBufFirstCaptured = relStart
+        if (relEnd > loopBufLastCaptured) loopBufLastCaptured = relEnd
+        if (loopBufFirstCaptured == 0 && loopBufLastCaptured >= loopBufTargetLen - 64) {
+            loopBufCoversFullSection = true
+        }
     }
 
     fun needsRefill(currentSongFrame: Long, lowWaterFrames: Int): Boolean = synchronized(ringLock) {
@@ -219,7 +290,8 @@ private class StreamingAacStemBuffer(
             }
 
             runCatching { dec.flush() }
-            ext.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val seekUs = max(0L, targetUs - 100_000L)
+            ext.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             inputEOS = false
             outputEOS = false
             pendingSkipFrames = 0L
@@ -239,7 +311,13 @@ private class StreamingAacStemBuffer(
         }
     }
 
-    fun refillIfNeeded(currentSongFrame: Long, lowWaterFrames: Int, targetFillFrames: Int) {
+    fun refillIfNeeded(
+        currentSongFrame: Long,
+        lowWaterFrames: Int,
+        targetFillFrames: Int,
+        isStale: () -> Boolean = { false },
+    ) {
+        if (isStale()) return
         val (currentAvail, eof, decNext) = synchronized(ringLock) {
             Triple(availableFrames, isEOF, decoderNextFrame)
         }
@@ -248,6 +326,7 @@ private class StreamingAacStemBuffer(
         if (behind >= (targetSampleRate / 2).toLong()) {
             if (!isRefilling.compareAndSet(false, true)) return
             try {
+                if (isStale()) return
                 seekAndPrefill(currentSongFrame, targetFillFrames)
             } finally {
                 isRefilling.set(false)
@@ -258,6 +337,7 @@ private class StreamingAacStemBuffer(
             if (!isRefilling.compareAndSet(false, true)) return
             try {
                 synchronized(codecLock) {
+                    if (isStale()) return
                     synchronized(ringLock) {
                         readIndex = writeIndex
                         availableFrames = 0
@@ -276,6 +356,7 @@ private class StreamingAacStemBuffer(
         if (!isRefilling.compareAndSet(false, true)) return
         try {
             synchronized(codecLock) {
+                if (isStale()) return
                 refillLocked(upToFrames = min(capacity - 8192, targetFillFrames), targetStartFrame = 0L)
             }
         } finally {
@@ -412,14 +493,25 @@ private class StreamingAacStemBuffer(
             val scale = 1f / 32768f
             synchronized(ringLock) {
                 val writable = min(count, capacity - availableFrames)
+                val chunkStart = decoderNextFrame
                 for (i in 0 until writable) {
-                    ringL[writeIndex] = sb.get().toFloat() * scale
-                    ringR[writeIndex] = sb.get().toFloat() * scale
+                    val rawL = sb.get()
+                    val rawR = sb.get()
+                    ringL[writeIndex] = rawL.toFloat() * scale
+                    ringR[writeIndex] = rawR.toFloat() * scale
                     writeIndex++
                     if (writeIndex >= capacity) writeIndex = 0
+                    if (loopBufTargetLen > 0) {
+                        val rel = ((chunkStart + i.toLong()) - loopBufStartFrame).toInt()
+                        if (rel in 0 until loopBufTargetLen) {
+                            loopBufL[rel] = rawL
+                            loopBufR[rel] = rawR
+                        }
+                    }
                 }
                 availableFrames += writable
                 decoderNextFrame += writable.toLong()
+                updateCaptureBoundsLocked(chunkStart, writable)
             }
             return
         }
@@ -432,14 +524,25 @@ private class StreamingAacStemBuffer(
 
         synchronized(ringLock) {
             val writable = min(count, capacity - availableFrames)
+            val chunkStart = decoderNextFrame
             for (i in 0 until writable) {
-                ringL[writeIndex] = dstL[skip + i]
-                ringR[writeIndex] = dstR[skip + i]
+                val fL = dstL[skip + i]
+                val fR = dstR[skip + i]
+                ringL[writeIndex] = fL
+                ringR[writeIndex] = fR
                 writeIndex++
                 if (writeIndex >= capacity) writeIndex = 0
+                if (loopBufTargetLen > 0) {
+                    val rel = ((chunkStart + i.toLong()) - loopBufStartFrame).toInt()
+                    if (rel in 0 until loopBufTargetLen) {
+                        loopBufL[rel] = (fL.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                        loopBufR[rel] = (fR.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    }
+                }
             }
             availableFrames += writable
             decoderNextFrame += writable.toLong()
+            updateCaptureBoundsLocked(chunkStart, writable)
         }
     }
 
@@ -498,11 +601,8 @@ private class StreamingAacStemBuffer(
         return outL to outR
     }
 
-    fun prepareLoopHead(startFrame: Long, lengthFrames: Int) {
-        if (lengthFrames <= 0) {
-            clearLoopHead()
-            return
-        }
+    fun backfillLoopPrefix(startFrame: Long, missingFrames: Int) {
+        if (missingFrames <= 0) return
         val tempExt = MediaExtractor()
         var tempDec: MediaCodec? = null
         try {
@@ -518,10 +618,7 @@ private class StreamingAacStemBuffer(
                     break
                 }
             }
-            if (trackIdx < 0 || fmt == null) {
-                clearLoopHead()
-                return
-            }
+            if (trackIdx < 0 || fmt == null) return
             tempExt.selectTrack(trackIdx)
             var sRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetSampleRate
             var sCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
@@ -532,10 +629,11 @@ private class StreamingAacStemBuffer(
             dec.start()
 
             val targetUs = (max(0L, startFrame) * 1_000_000L) / targetSampleRate.toLong()
-            tempExt.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val seekUs = max(0L, targetUs - 100_000L)
+            tempExt.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-            val headL = FloatArray(lengthFrames)
-            val headR = FloatArray(lengthFrames)
+            val headL = ShortArray(missingFrames)
+            val headR = ShortArray(missingFrames)
             var filled = 0
             var inEOS = false
             var outEOS = false
@@ -544,7 +642,7 @@ private class StreamingAacStemBuffer(
             var eosRetries = 0
             val info = MediaCodec.BufferInfo()
 
-            while (filled < lengthFrames && !outEOS) {
+            while (filled < missingFrames && !outEOS) {
                 if (!inEOS) {
                     for (a in 0 until 6) {
                         val inIdx = dec.dequeueInputBuffer(0L)
@@ -587,6 +685,8 @@ private class StreamingAacStemBuffer(
                                 val decodedStart = (info.presentationTimeUs.coerceAtLeast(0L) * targetSampleRate.toLong() + 500_000L) / 1_000_000L
                                 if (decodedStart < startFrame) {
                                     skipRemaining = startFrame - decodedStart
+                                } else if (decodedStart > startFrame) {
+                                    filled = min(missingFrames, (decodedStart - startFrame).toInt())
                                 }
                             }
                             outBuf.position(info.offset)
@@ -596,15 +696,30 @@ private class StreamingAacStemBuffer(
                             val isFloat = sEnc == AudioFormat.ENCODING_PCM_FLOAT
                             val srcFrames = info.size / ((if (isFloat) 4 else 2) * ch)
                             if (srcFrames > 0) {
-                                val (srcL, srcR) = decodeToStereoFloat(outBuf, srcFrames, ch, isFloat, sRate, targetSampleRate)
-                                val skip = min(skipRemaining, srcL.size.toLong()).toInt()
-                                skipRemaining -= skip.toLong()
-                                val toCopy = min(lengthFrames - filled, srcL.size - skip)
-                                for (i in 0 until toCopy) {
-                                    headL[filled + i] = srcL[skip + i]
-                                    headR[filled + i] = srcR[skip + i]
+                                if (!isFloat && ch == 2 && sRate == targetSampleRate) {
+                                    val sb = outBuf.asShortBuffer()
+                                    val skip = min(skipRemaining, srcFrames.toLong()).toInt()
+                                    if (skip > 0) {
+                                        skipRemaining -= skip.toLong()
+                                        sb.position(skip * 2)
+                                    }
+                                    val toCopy = min(missingFrames - filled, srcFrames - skip)
+                                    for (i in 0 until toCopy) {
+                                        headL[filled + i] = sb.get()
+                                        headR[filled + i] = sb.get()
+                                    }
+                                    filled += toCopy
+                                } else {
+                                    val (srcL, srcR) = decodeToStereoFloat(outBuf, srcFrames, ch, isFloat, sRate, targetSampleRate)
+                                    val skip = min(skipRemaining, srcL.size.toLong()).toInt()
+                                    skipRemaining -= skip.toLong()
+                                    val toCopy = min(missingFrames - filled, srcL.size - skip)
+                                    for (i in 0 until toCopy) {
+                                        headL[filled + i] = (srcL[skip + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                        headR[filled + i] = (srcR[skip + i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                    }
+                                    filled += toCopy
                                 }
-                                filled += toCopy
                             }
                         }
                         dec.releaseOutputBuffer(outIdx, false)
@@ -614,13 +729,21 @@ private class StreamingAacStemBuffer(
             }
 
             synchronized(ringLock) {
-                loopHeadStartFrame = startFrame
-                loopHeadCount = filled
-                loopHeadL = headL
-                loopHeadR = headR
+                if (loopBufStartFrame == startFrame && loopBufTargetLen > 0) {
+                    val copyLen = min(filled, loopBufTargetLen)
+                    for (i in 0 until copyLen) {
+                        loopBufL[i] = headL[i]
+                        loopBufR[i] = headR[i]
+                    }
+                    loopBufFirstCaptured = 0
+                    if (copyLen > loopBufLastCaptured) loopBufLastCaptured = copyLen
+                    if (loopBufLastCaptured >= loopBufTargetLen - 64) {
+                        loopBufCoversFullSection = true
+                    }
+                }
             }
-        } catch (_: Throwable) {
-            clearLoopHead()
+        } catch (t: Throwable) {
+            Log.w("PracticeAudioEngine", "backfillLoopPrefix failed for ${file.name}: ${t.message}")
         } finally {
             runCatching { tempDec?.stop() }
             runCatching { tempDec?.release() }
@@ -634,20 +757,22 @@ private class StreamingAacStemBuffer(
             outR[dstOffset + i] = 0f
         }
         synchronized(ringLock) {
-            val inHead = loopHeadStartFrame >= 0L &&
-                loopHeadCount > 0 &&
-                atSongFrame >= loopHeadStartFrame &&
-                atSongFrame < loopHeadStartFrame + loopHeadCount.toLong()
+            val headOffset = (atSongFrame - loopBufStartFrame).toInt()
+            val inHead = loopBufStartFrame >= 0L &&
+                loopBufTargetLen > 0 &&
+                atSongFrame >= loopBufStartFrame &&
+                headOffset >= loopBufFirstCaptured &&
+                headOffset < loopBufLastCaptured
             val ringCovers = availableFrames > 0 &&
                 atSongFrame >= bufferStartFrame &&
                 atSongFrame < bufferStartFrame + availableFrames.toLong()
 
-            if (inHead && !ringCovers) {
-                val headOffset = (atSongFrame - loopHeadStartFrame).toInt()
-                val fromHead = min(count, loopHeadCount - headOffset)
+            if (inHead && (loopBufCoversFullSection || !ringCovers)) {
+                val fromHead = min(count, loopBufLastCaptured - headOffset)
+                val scale = 1f / 32768f
                 for (i in 0 until fromHead) {
-                    outL[dstOffset + i] = loopHeadL[headOffset + i]
-                    outR[dstOffset + i] = loopHeadR[headOffset + i]
+                    outL[dstOffset + i] = loopBufL[headOffset + i].toFloat() * scale
+                    outR[dstOffset + i] = loopBufR[headOffset + i].toFloat() * scale
                 }
                 if (fromHead == count) return
                 readFromRingLocked(
@@ -775,6 +900,8 @@ private class StreamingAacStemBuffer(
 private class MixerRenderState {
     val lock = Any()
     var stems: List<StreamingAacStemBuffer> = emptyList()
+    var stemAudible = BooleanArray(0)
+    var stemIsPriority = BooleanArray(0)
     var gainL = FloatArray(0)
     var gainR = FloatArray(0)
     var currentGainL = FloatArray(0)
@@ -795,6 +922,11 @@ private class MixerRenderState {
     var loopStartFrame = 0L
     var loopEndFrame = 0L
     var loopHeadFrames = 0
+    var queuedJumpEnabled = false
+    var queuedJumpTriggerFrame = 0L
+    var queuedJumpTargetFrame = 0L
+    var queuedJumpHeadFrames = 0
+    var queuedJumpFired = false
     var pendingLoopSeekFrame: Long? = null
     var resumeAfterLoopSeek = false
     var reachedSongEnd = false
@@ -824,6 +956,10 @@ private class MixerRenderState {
         val lStart: Long
         val lEnd: Long
         val lHeadFrames: Int
+        val qEnabled: Boolean
+        val qTrigger: Long
+        val qTarget: Long
+        val qHeadFrames: Int
         val existingPendingSeek: Long?
 
         synchronized(lock) {
@@ -837,14 +973,33 @@ private class MixerRenderState {
             lStart = loopStartFrame
             lEnd = loopEndFrame
             lHeadFrames = loopHeadFrames
+            qEnabled = queuedJumpEnabled
+            qTrigger = queuedJumpTriggerFrame
+            qTarget = queuedJumpTargetFrame
+            qHeadFrames = queuedJumpHeadFrames
             existingPendingSeek = pendingLoopSeekFrame
 
             if (!playing || stemCount == 0) return
 
             val effectiveLoopEnd = if (totFrames > 0L) min(lEnd, totFrames) else lEnd
             val isLoopValid = loopOn && effectiveLoopEnd > lStart + 100L
+            val effectiveQueuedTrigger = if (totFrames > 0L) min(qTrigger, totFrames) else qTrigger
+            val isQueuedValid = qEnabled && effectiveQueuedTrigger > 0L && qTarget >= 0L
 
-            if (isLoopValid && curFrame >= effectiveLoopEnd) {
+            if (isQueuedValid && curFrame >= effectiveQueuedTrigger) {
+                queuedJumpEnabled = false
+                queuedJumpFired = true
+                val allReady = stemList.indices.all { idx ->
+                    (idx < stemAudible.size && !stemAudible[idx]) || stemList[idx].hasLoopHead(qTarget)
+                }
+                if (!allReady) {
+                    isPlaying = false
+                    currentFrame = qTarget
+                    pendingLoopSeekFrame = qTarget
+                    resumeAfterLoopSeek = true
+                    return
+                }
+            } else if (!isQueuedValid && isLoopValid && curFrame >= effectiveLoopEnd) {
                 val allReady = stemList.all { it.hasLoopHead(lStart) }
                 if (!allReady) {
                     isPlaying = false
@@ -853,7 +1008,7 @@ private class MixerRenderState {
                     resumeAfterLoopSeek = true
                     return
                 }
-            } else if (!isLoopValid && totFrames > 0L && curFrame >= totFrames) {
+            } else if (!isQueuedValid && !isLoopValid && totFrames > 0L && curFrame >= totFrames) {
                 isPlaying = false
                 reachedSongEnd = true
                 return
@@ -862,6 +1017,8 @@ private class MixerRenderState {
 
         val effectiveLoopEnd = if (totFrames > 0L) min(lEnd, totFrames) else lEnd
         val isLoopValid = loopOn && effectiveLoopEnd > lStart + 100L
+        val effectiveQueuedTrigger = if (totFrames > 0L) min(qTrigger, totFrames) else qTrigger
+        val isQueuedValid = qEnabled && effectiveQueuedTrigger > 0L && qTarget >= 0L
 
         var modeType = 0 // 0 = full, 1 = split, 2 = partialAndPause
         var firstStart = curFrame
@@ -870,25 +1027,63 @@ private class MixerRenderState {
         var secondCount = 0
         var nextFrame = curFrame + count.toLong()
         var scheduleTailSeek: Long? = null
+        var resumeTargetFrame = lStart
 
-        if (isLoopValid && curFrame >= effectiveLoopEnd) {
+        if (isQueuedValid && curFrame >= effectiveQueuedTrigger) {
+            val rawTail = qTarget + qHeadFrames.toLong()
+            val tailFrame = if (totFrames > 0L) min(rawTail, totFrames) else rawTail
+            firstStart = qTarget
+            firstCount = count
+            nextFrame = qTarget + count.toLong()
+            if (existingPendingSeek == null) scheduleTailSeek = tailFrame
+        } else if (isQueuedValid && curFrame < effectiveQueuedTrigger && curFrame + count.toLong() > effectiveQueuedTrigger) {
+            synchronized(lock) {
+                queuedJumpEnabled = false
+                queuedJumpFired = true
+            }
+            firstCount = (effectiveQueuedTrigger - curFrame).toInt()
+            secondCount = count - firstCount
+            val allReady = stemList.indices.all { idx ->
+                (idx < stemAudible.size && !stemAudible[idx]) || stemList[idx].hasLoopHead(qTarget)
+            }
+            if (allReady) {
+                modeType = 1
+                val rawTail = qTarget + qHeadFrames.toLong()
+                val tailFrame = if (totFrames > 0L) min(rawTail, totFrames) else rawTail
+                secondStart = qTarget
+                nextFrame = qTarget + secondCount.toLong()
+                if (existingPendingSeek == null) scheduleTailSeek = tailFrame
+            } else {
+                modeType = 2
+                resumeTargetFrame = qTarget
+            }
+        } else if (isLoopValid && curFrame >= effectiveLoopEnd) {
+            val allFull = stemList.indices.all { idx ->
+                (idx < stemAudible.size && !stemAudible[idx]) || stemList[idx].hasFullLoopBuffer(lStart)
+            }
             val tailFrame = lStart + min(lHeadFrames, (effectiveLoopEnd - lStart).toInt()).toLong()
             firstStart = lStart
             firstCount = count
             nextFrame = lStart + count.toLong()
-            if (existingPendingSeek == null) scheduleTailSeek = tailFrame
+            if (!allFull && existingPendingSeek == null) scheduleTailSeek = tailFrame
         } else if (isLoopValid && curFrame < effectiveLoopEnd && curFrame + count.toLong() > effectiveLoopEnd) {
             firstCount = (effectiveLoopEnd - curFrame).toInt()
             secondCount = count - firstCount
-            val allReady = stemList.all { it.hasLoopHead(lStart) }
+            val allFull = stemList.indices.all { idx ->
+                (idx < stemAudible.size && !stemAudible[idx]) || stemList[idx].hasFullLoopBuffer(lStart)
+            }
+            val allReady = allFull || stemList.indices.all { idx ->
+                (idx < stemAudible.size && !stemAudible[idx]) || stemList[idx].hasLoopHead(lStart)
+            }
             if (allReady) {
                 modeType = 1
                 val tailFrame = lStart + min(lHeadFrames, (effectiveLoopEnd - lStart).toInt()).toLong()
                 secondStart = lStart
                 nextFrame = lStart + secondCount.toLong()
-                if (existingPendingSeek == null) scheduleTailSeek = tailFrame
+                if (!allFull && existingPendingSeek == null) scheduleTailSeek = tailFrame
             } else {
                 modeType = 2
+                resumeTargetFrame = lStart
             }
         }
 
@@ -1003,8 +1198,8 @@ private class MixerRenderState {
                 }
                 else -> {
                     isPlaying = false
-                    currentFrame = lStart
-                    pendingLoopSeekFrame = lStart
+                    currentFrame = resumeTargetFrame
+                    pendingLoopSeekFrame = resumeTargetFrame
                     resumeAfterLoopSeek = true
                 }
             }
@@ -1064,6 +1259,9 @@ class PracticeAudioEngine(
     private val _activeLoopSection = MutableStateFlow<ArrangementSectionRef?>(null)
     val activeLoopSection: StateFlow<ArrangementSectionRef?> = _activeLoopSection.asStateFlow()
 
+    private val _queuedSection = MutableStateFlow<ArrangementSectionRef?>(null)
+    val queuedSection: StateFlow<ArrangementSectionRef?> = _queuedSection.asStateFlow()
+
     private val _loadedSongManifest = MutableStateFlow<PracticeSongManifest?>(null)
     val loadedSongManifest: StateFlow<PracticeSongManifest?> = _loadedSongManifest.asStateFlow()
 
@@ -1085,6 +1283,10 @@ class PracticeAudioEngine(
     private val refillPool = Executors.newFixedThreadPool(6) { r ->
         Thread(r, "JellyStemWorker").apply { isDaemon = true }
     }
+    private val loopHeadExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "JellyLoopHeadPrep").apply { isDaemon = true }
+    }
+    private var activeCaptureSectionId: String? = null
     private var decoderFuture: ScheduledFuture<*>? = null
     private val genLock = Any()
     private var seekGeneration = 0
@@ -1193,8 +1395,14 @@ class PracticeAudioEngine(
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
                 Log.i("PracticeAudioEngine", "Loaded ${buffers.size} stems in ${elapsedMs}ms at ${activeRate}Hz")
 
+                val isPriority = BooleanArray(loaded.size) { idx ->
+                    val d = loaded[idx].descriptor
+                    d.isClick || d.isGuide
+                }
                 synchronized(renderState.lock) {
                     renderState.stems = buffers
+                    renderState.stemIsPriority = isPriority
+                    renderState.stemAudible = BooleanArray(buffers.size) { true }
                     renderState.gainL = FloatArray(buffers.size) { 1f }
                     renderState.gainR = FloatArray(buffers.size) { 1f }
                     renderState.currentGainL = FloatArray(buffers.size) { 1f }
@@ -1257,6 +1465,11 @@ class PracticeAudioEngine(
             renderState.loopStartFrame = 0L
             renderState.loopEndFrame = 0L
             renderState.loopHeadFrames = 0
+            renderState.queuedJumpEnabled = false
+            renderState.queuedJumpTriggerFrame = 0L
+            renderState.queuedJumpTargetFrame = 0L
+            renderState.queuedJumpHeadFrames = 0
+            renderState.queuedJumpFired = false
             renderState.pendingLoopSeekFrame = null
             renderState.resumeAfterLoopSeek = false
         }
@@ -1273,6 +1486,7 @@ class PracticeAudioEngine(
         _duration.value = 0.0
         _isLoopingSection.value = false
         _activeLoopSection.value = null
+        _queuedSection.value = null
         zeroAllMeters()
     }
 
@@ -1309,6 +1523,7 @@ class PracticeAudioEngine(
         stopMeterTicker()
         stopAudioTrack()
         playhead.currentTime = frame.toDouble() / sampleRate.toDouble()
+        clearQueuedSection(notify = false)
         zeroAllMeters()
         if (wasPlaying) {
             onPlaybackUpdate?.invoke(playhead.currentTime, false)
@@ -1317,6 +1532,7 @@ class PracticeAudioEngine(
 
     fun seek(time: Double) {
         if (_isLoadingAudio.value) return
+        clearQueuedSection(notify = false)
         val clamped = time.coerceIn(0.0, _duration.value)
         val targetFrame = (clamped * sampleRate).toLong()
 
@@ -1358,16 +1574,110 @@ class PracticeAudioEngine(
     }
 
     fun jumpToSection(section: ArrangementSectionRef) {
+        clearQueuedSection(notify = false)
         if (_isLoopingSection.value) {
             setLoopSection(section)
         }
         seek(section.startTime ?: 0.0)
     }
 
+    fun selectOrQueueSection(section: ArrangementSectionRef) {
+        if (!_isPlaying.value) {
+            clearQueuedSection(notify = false)
+            jumpToSection(section)
+            return
+        }
+        if (_queuedSection.value?.id == section.id) {
+            clearQueuedSection(notify = true)
+            return
+        }
+        if (_isLoopingSection.value) {
+            _isLoopingSection.value = false
+            setLoopSection(null)
+        }
+
+        var exactFrame = 0L
+        var totFrames = 0L
+        var bufs: List<StreamingAacStemBuffer> = emptyList()
+        var audibleFlags = BooleanArray(0)
+        synchronized(renderState.lock) {
+            exactFrame = renderState.currentFrame
+            totFrames = renderState.totalFrames
+            bufs = renderState.stems
+            audibleFlags = renderState.stemAudible
+        }
+        val exactTime = exactFrame.toDouble() / sampleRate.toDouble()
+        val currentSec = nearestSection(exactTime)
+        val triggerTime = currentSec?.endTime
+        val targetStart = section.startTime
+
+        if (triggerTime == null || triggerTime <= exactTime + 0.05 || targetStart == null) {
+            clearQueuedSection(notify = false)
+            jumpToSection(section)
+            return
+        }
+
+        val triggerFrame = if (totFrames > 0L) min((triggerTime * sampleRate).toLong(), totFrames) else (triggerTime * sampleRate).toLong()
+        val targetFrame = max(0L, (targetStart * sampleRate).toLong())
+        val maxAvail = if (totFrames > 0L) max(0, (totFrames - targetFrame).toInt()) else (sampleRate * 2)
+        val headLen = min((sampleRate * 2), maxAvail)
+
+        _queuedSection.value = section
+        val myLoopGen = synchronized(genLock) { ++loopGeneration }
+
+        synchronized(renderState.lock) {
+            renderState.queuedJumpEnabled = true
+            renderState.queuedJumpTriggerFrame = triggerFrame
+            renderState.queuedJumpTargetFrame = targetFrame
+            renderState.queuedJumpHeadFrames = headLen
+            renderState.queuedJumpFired = false
+            renderState.pendingLoopSeekFrame = null
+            renderState.resumeAfterLoopSeek = false
+        }
+
+        for ((idx, buf) in bufs.withIndex()) {
+            buf.setCaptureWindow(targetFrame, headLen)
+            val isAudible = idx >= audibleFlags.size || audibleFlags[idx]
+            if (!isAudible) continue
+            val missing = buf.missingPrefixFrames(targetFrame)
+            if (missing > 0) {
+                loopHeadExecutor.execute {
+                    if (synchronized(genLock) { loopGeneration } != myLoopGen) return@execute
+                    buf.backfillLoopPrefix(targetFrame, missing)
+                }
+            }
+        }
+
+        onPlaybackUpdate?.invoke(playhead.currentTime, _isPlaying.value)
+    }
+
+    fun clearQueuedSection(notify: Boolean = true) {
+        _queuedSection.value = null
+        val myLoopGen = synchronized(genLock) { ++loopGeneration }
+        val bufs = synchronized(renderState.lock) {
+            renderState.queuedJumpEnabled = false
+            renderState.queuedJumpTriggerFrame = 0L
+            renderState.queuedJumpTargetFrame = 0L
+            renderState.queuedJumpHeadFrames = 0
+            renderState.queuedJumpFired = false
+            renderState.stems
+        }
+        if (!_isLoopingSection.value) {
+            loadExecutor.execute {
+                if (synchronized(genLock) { loopGeneration } != myLoopGen) return@execute
+                bufs.forEach { it.clearLoopHead() }
+            }
+        }
+        if (notify) {
+            onPlaybackUpdate?.invoke(playhead.currentTime, _isPlaying.value)
+        }
+    }
+
     fun toggleLoopSection() {
         val next = !_isLoopingSection.value
         _isLoopingSection.value = next
         if (next) {
+            clearQueuedSection(notify = false)
             val exactFrame = synchronized(renderState.lock) { renderState.currentFrame }
             val exactTime = exactFrame.toDouble() / sampleRate.toDouble()
             val sec = nearestSection(exactTime) ?: sections.firstOrNull()
@@ -1384,32 +1694,46 @@ class PracticeAudioEngine(
         val start = section?.startTime
         val rawEnd = section?.endTime
         if (section != null && start != null && rawEnd != null && rawEnd > start + 0.1) {
-            val (totFrames, bufs) = synchronized(renderState.lock) {
-                renderState.totalFrames to renderState.stems
+            val (totFrames, bufs, audibleFlags) = synchronized(renderState.lock) {
+                Triple(renderState.totalFrames, renderState.stems, renderState.stemAudible)
             }
             val startFrame = max(0L, (start * sampleRate).toLong())
             val rawEndFrame = (rawEnd * sampleRate).toLong()
             val endFrame = if (totFrames > 0L) min(rawEndFrame, totFrames) else rawEndFrame
             if (endFrame <= startFrame + 100L) {
+                _isLoopingSection.value = false
                 setLoopSection(null)
                 return
             }
-            val headLen = min((sampleRate * 1.5).toInt(), (endFrame - startFrame).toInt())
+            val sectionLen = (endFrame - startFrame).toInt()
+            val maxFullLoopFrames = (sampleRate * 45.0).toInt()
+            val coversFull = sectionLen <= maxFullLoopFrames
+            val bufLen = if (coversFull) sectionLen else min((sampleRate * 3.0).toInt(), sectionLen)
+            activeCaptureSectionId = section.id
             synchronized(renderState.lock) {
                 renderState.loopEnabled = true
                 renderState.loopStartFrame = startFrame
                 renderState.loopEndFrame = endFrame
-                renderState.loopHeadFrames = headLen
+                renderState.loopHeadFrames = bufLen
                 renderState.pendingLoopSeekFrame = null
                 renderState.resumeAfterLoopSeek = false
             }
-            for (buf in bufs) {
-                refillPool.execute {
-                    if (synchronized(genLock) { loopGeneration } != myLoopGen) return@execute
-                    buf.prepareLoopHead(startFrame, headLen)
+            for ((idx, buf) in bufs.withIndex()) {
+                buf.setCaptureWindow(startFrame, bufLen)
+                val isAudible = idx >= audibleFlags.size || audibleFlags[idx]
+                if (!isAudible) continue
+                val missing = buf.missingPrefixFrames(startFrame)
+                if (missing > 0) {
+                    loopHeadExecutor.execute {
+                        if (synchronized(genLock) { loopGeneration } != myLoopGen) return@execute
+                        buf.backfillLoopPrefix(startFrame, missing)
+                    }
                 }
             }
         } else {
+            _isLoopingSection.value = false
+            activeCaptureSectionId = null
+            synchronized(genLock) { ++seekGeneration }
             val bufs = synchronized(renderState.lock) {
                 renderState.loopEnabled = false
                 renderState.loopStartFrame = 0L
@@ -1515,11 +1839,13 @@ class PracticeAudioEngine(
         val anySolo = cur.stemsById.values.any { it.isSoloed }
         val gL = FloatArray(stemList.size)
         val gR = FloatArray(stemList.size)
+        val audibleArr = BooleanArray(stemList.size)
 
         for ((idx, stem) in stemList.withIndex()) {
             val s = cur.stemsById[stem.id] ?: PracticeStemMixState()
             val isSoloSafe = stem.descriptor.isClick || stem.descriptor.isGuide
             val audible = if (anySolo) (s.isSoloed || (isSoloSafe && !s.isMuted)) else !s.isMuted
+            audibleArr[idx] = audible
             if (!audible) continue
             val baseGain = faderToGain(s.volume)
             val p = s.pan.coerceIn(-1f, 1f)
@@ -1527,10 +1853,25 @@ class PracticeAudioEngine(
             gR[idx] = baseGain * (if (p < 0f) 1f + p else 1f)
         }
 
-        synchronized(renderState.lock) {
+        val (bufs, loopOn, lStart) = synchronized(renderState.lock) {
             if (renderState.gainL.size == gL.size) {
                 renderState.gainL = gL
                 renderState.gainR = gR
+                renderState.stemAudible = audibleArr
+            }
+            Triple(renderState.stems, renderState.loopEnabled, renderState.loopStartFrame)
+        }
+        if (loopOn) {
+            val myLoopGen = synchronized(genLock) { loopGeneration }
+            for ((idx, buf) in bufs.withIndex()) {
+                if (!audibleArr.getOrElse(idx) { true }) continue
+                val missing = buf.missingPrefixFrames(lStart)
+                if (missing > 0) {
+                    loopHeadExecutor.execute {
+                        if (synchronized(genLock) { loopGeneration } != myLoopGen) return@execute
+                        buf.backfillLoopPrefix(lStart, missing)
+                    }
+                }
             }
         }
     }
@@ -1623,31 +1964,65 @@ class PracticeAudioEngine(
 
     private fun startDecoderLoop() {
         stopDecoderLoop()
-        val lowWater = sampleRate * 2
-        val targetFill = sampleRate * 5
+        val lowWater = sampleRate * 3
+        val sliceFrames = sampleRate * 1
         decoderFuture = decoderExecutor.scheduleWithFixedDelay({
-            val (bufs, loopSeek, resumeAfter, curFrame) = synchronized(renderState.lock) {
+            val state = synchronized(renderState.lock) {
                 val seek = renderState.pendingLoopSeekFrame
                 val resume = renderState.resumeAfterLoopSeek
                 renderState.pendingLoopSeekFrame = null
                 renderState.resumeAfterLoopSeek = false
-                Quad(renderState.stems, seek, resume, renderState.currentFrame)
+                DecoderLoopSnapshot(
+                    bufs = renderState.stems,
+                    audible = renderState.stemAudible,
+                    priority = renderState.stemIsPriority,
+                    loopSeek = seek,
+                    resumeAfter = resume,
+                    curFrame = renderState.currentFrame,
+                    loopOn = renderState.loopEnabled,
+                    lStart = renderState.loopStartFrame,
+                    lEnd = renderState.loopEndFrame,
+                )
             }
-            if (loopSeek != null) {
-                val futures = bufs.map { buf ->
-                    refillPool.submit { buf.seekAndPrefill(loopSeek, targetFill) }
+            if (state.loopSeek != null) {
+                synchronized(genLock) { ++seekGeneration }
+                val loopPrefill = sampleRate * 2
+                val futures = state.bufs.mapIndexedNotNull { idx, buf ->
+                    if (idx < state.audible.size && !state.audible[idx]) return@mapIndexedNotNull null
+                    refillPool.submit { buf.seekAndPrefill(state.loopSeek, loopPrefill) }
                 }
                 for (f in futures) {
                     runCatching { f.get() }
                 }
-                if (resumeAfter) {
+                if (state.resumeAfter) {
                     synchronized(renderState.lock) { renderState.isPlaying = true }
                 }
+            } else if (
+                state.loopOn &&
+                state.curFrame >= state.lStart &&
+                state.curFrame <= state.lEnd &&
+                state.bufs.isNotEmpty() &&
+                state.bufs.indices.all { idx ->
+                    (idx < state.audible.size && !state.audible[idx]) || state.bufs[idx].hasFullLoopBuffer(state.lStart)
+                }
+            ) {
+                // Full section for all audible stems is cached in RAM PCM16; zero MediaCodec CPU while looping
             } else {
-                for (buf in bufs) {
-                    if (buf.needsRefill(curFrame, lowWater) && !buf.isRefilling.get()) {
-                        refillPool.execute {
-                            buf.refillIfNeeded(curFrame, lowWater, targetFill)
+                val myGen = synchronized(genLock) { seekGeneration }
+                val candidates = state.bufs.indices.mapNotNull { idx ->
+                    if (idx < state.audible.size && !state.audible[idx]) return@mapNotNull null
+                    val buf = state.bufs[idx]
+                    if (buf.isRefilling.get() || !buf.needsRefill(state.curFrame, lowWater)) return@mapNotNull null
+                    val isPrio = idx < state.priority.size && state.priority[idx]
+                    Triple(idx, if (isPrio) 0 else 1, buf.bufferedFrames())
+                }.sortedWith(compareBy({ it.second }, { it.third }))
+
+                for ((idx, _, curBuf) in candidates) {
+                    val buf = state.bufs[idx]
+                    val target = curBuf + sliceFrames
+                    refillPool.execute {
+                        buf.refillIfNeeded(state.curFrame, lowWater, target) {
+                            synchronized(genLock) { seekGeneration } != myGen
                         }
                     }
                 }
@@ -1678,10 +2053,13 @@ class PracticeAudioEngine(
                 val rawML: Float
                 val rawMR: Float
 
+                var jumpFired = false
                 synchronized(renderState.lock) {
                     frame = renderState.currentFrame
                     ended = renderState.reachedSongEnd
                     renderState.reachedSongEnd = false
+                    jumpFired = renderState.queuedJumpFired
+                    renderState.queuedJumpFired = false
                     rawPL = renderState.peakL.copyOf()
                     rawPR = renderState.peakR.copyOf()
                     renderState.peakL.fill(0f)
@@ -1696,6 +2074,13 @@ class PracticeAudioEngine(
                     pause()
                     seek(0.0)
                     return@launch
+                }
+
+                if (jumpFired) {
+                    _queuedSection.value = null
+                    val t = frame.toDouble() / sampleRate.toDouble()
+                    playhead.currentTime = t
+                    onPlaybackUpdate?.invoke(t, _isPlaying.value)
                 }
 
                 val frames60 = (dt * 60f).coerceIn(0.25f, 4.0f)
@@ -1733,9 +2118,23 @@ class PracticeAudioEngine(
                 masterMeter.update(smoothedMasterPeakL, smoothedMasterPeakR, dt)
 
                 displayTickCount++
-                if (displayTickCount % 2 == 0) {
+                if (!jumpFired && displayTickCount % 2 == 0) {
                     val t = frame.toDouble() / sampleRate.toDouble()
                     playhead.currentTime = t
+                    if (!_isLoopingSection.value && _queuedSection.value == null) {
+                        val sec = currentSection(t) ?: currentSection(t + 1.5)
+                        val st = sec?.startTime
+                        val en = sec?.endTime
+                        if (sec != null && st != null && en != null && en > st + 0.1 && (en - st) <= 45.0) {
+                            if (activeCaptureSectionId != sec.id) {
+                                activeCaptureSectionId = sec.id
+                                val startF = max(0L, (st * sampleRate).toLong())
+                                val lenF = max(1, ((en - st) * sampleRate).toInt())
+                                val bufs = synchronized(renderState.lock) { renderState.stems }
+                                for (b in bufs) b.setCaptureWindow(startF, lenF)
+                            }
+                        }
+                    }
                     onPlaybackUpdate?.invoke(t, _isPlaying.value)
                 }
             }
@@ -1756,5 +2155,15 @@ class PracticeAudioEngine(
         _stems.value.forEach { it.meter.reset() }
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+    private data class DecoderLoopSnapshot(
+        val bufs: List<StreamingAacStemBuffer>,
+        val audible: BooleanArray,
+        val priority: BooleanArray,
+        val loopSeek: Long?,
+        val resumeAfter: Boolean,
+        val curFrame: Long,
+        val loopOn: Boolean,
+        val lStart: Long,
+        val lEnd: Long,
+    )
 }

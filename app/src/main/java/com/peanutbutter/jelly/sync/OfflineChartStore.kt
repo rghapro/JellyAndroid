@@ -59,6 +59,7 @@ data class MusicianViewSettings(
     val showBarBeatPill: Boolean = true,
     val showSectionBarPill: Boolean = true,
     val pdfScrollDirection: PdfScrollDirection = PdfScrollDirection.VERTICAL,
+    val autoPurgePracticeDays: Int = 3,
 ) {
     fun effectiveNotationMode(songId: String?): ChordNotationMode {
         if (songId == null) return notationMode

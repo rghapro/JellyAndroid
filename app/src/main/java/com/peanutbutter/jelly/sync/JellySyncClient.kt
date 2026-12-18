@@ -88,43 +88,87 @@ data class TransportClockState(
 class SectionProgressClock {
     var activeSectionStartTime: Double? = null
     var activeSectionDuration: Double? = null
+    var activeSectionFillDuration: Double? = null
     var songTimeAnchor: Double = 0.0
     var songTimeAnchorNanos: Long = 0L
     var playbackRate: Double = 1.0
+    var discontinuityToken: Int = 0
+    private var consecutiveLargeDriftCount: Int = 0
+    private var lastLargeDriftSign: Int = 0
     var bpm: Double = 120.0
     var timeSignatureNumerator: Int = 4
     var timeSignatureDenominator: Int = 4
     var lastBeatNanos: Long = 0L
 
-    fun currentEstimatedSongTime(nowNanos: Long): Double {
+    fun currentEstimatedSongTime(nowNanos: Long = System.nanoTime()): Double {
         if (songTimeAnchorNanos == 0L) return songTimeAnchor
         val elapsedSec = ((nowNanos - songTimeAnchorNanos).coerceAtLeast(0L)) / 1_000_000_000.0
         return songTimeAnchor + elapsedSec * playbackRate
     }
 
-    fun syncTransportTime(hostTime: Double, nowNanos: Long) {
+    fun isBeatFlashing(nowNanos: Long, isPlaying: Boolean): Boolean {
+        if (!isPlaying) return false
+        val liveBPM = maxOf(20.0, bpm)
+        val liveDen = timeSignatureDenominator.coerceAtLeast(1)
+        val beatDuration = maxOf(0.10, (60.0 / liveBPM) * (4.0 / liveDen.toDouble()))
+        if (lastBeatNanos > 0L) {
+            val elapsed = ((nowNanos - lastBeatNanos).coerceAtLeast(0L)) / 1_000_000_000.0
+            val beatFraction = (elapsed % beatDuration) / beatDuration
+            return beatFraction < 0.45
+        }
+        val songTime = currentEstimatedSongTime(nowNanos).coerceAtLeast(0.0)
+        val beatFraction = (songTime % beatDuration) / beatDuration
+        return beatFraction < 0.45
+    }
+
+    fun syncTransportTime(hostTime: Double, nowNanos: Long = System.nanoTime()) {
         if (songTimeAnchorNanos == 0L) {
             songTimeAnchor = hostTime
             songTimeAnchorNanos = nowNanos
             playbackRate = 1.0
+            consecutiveLargeDriftCount = 0
+            discontinuityToken++
             return
         }
         val currentEstimate = currentEstimatedSongTime(nowNanos)
         val drift = hostTime - currentEstimate
-        if (abs(drift) > 0.40) {
+        val driftSign = if (drift >= 0.0) 1 else -1
+        if (abs(drift) > 0.75 || (abs(drift) > 0.35 && consecutiveLargeDriftCount >= 1 && lastLargeDriftSign == driftSign)) {
             songTimeAnchor = hostTime
             songTimeAnchorNanos = nowNanos
             playbackRate = 1.0
-        } else {
+            consecutiveLargeDriftCount = 0
+            discontinuityToken++
+        } else if (abs(drift) > 0.35) {
+            consecutiveLargeDriftCount = 1
+            lastLargeDriftSign = driftSign
             songTimeAnchor = currentEstimate
             songTimeAnchorNanos = nowNanos
-            playbackRate = if (abs(drift) < 0.06) 1.0 else (1.0 + drift * 0.5).coerceIn(0.90, 1.10)
+            playbackRate = if (drift >= 0.0) 1.04 else 0.96
+        } else {
+            consecutiveLargeDriftCount = 0
+            songTimeAnchor = currentEstimate
+            songTimeAnchorNanos = nowNanos
+            playbackRate = if (abs(drift) < 0.08) 1.0 else (1.0 + drift * 0.25).coerceIn(0.96, 1.04)
+        }
+    }
+
+    fun syncLocalPracticeTime(time: Double, speed: Double, isDiscontinuity: Boolean) {
+        val nowNanos = System.nanoTime()
+        songTimeAnchor = time
+        songTimeAnchorNanos = nowNanos
+        playbackRate = speed.coerceIn(0.25, 2.0)
+        consecutiveLargeDriftCount = 0
+        if (isDiscontinuity) {
+            discontinuityToken++
         }
     }
 
     fun resetTimeAnchor() {
         songTimeAnchorNanos = 0L
         playbackRate = 1.0
+        consecutiveLargeDriftCount = 0
+        discontinuityToken++
     }
 }
 
@@ -167,7 +211,9 @@ data class JellyUiState(
     val settings: MusicianViewSettings = MusicianViewSettings(),
 ) {
     val isPracticeModeActive: Boolean
-        get() = activePracticeSetlistId != null && stageSource != StageSource.Live
+        get() = activePracticeSetlistId != null &&
+            stageSource != StageSource.Live &&
+            setlist?.setlistId == activePracticeSetlistId
 
     val currentViewedSong: ChartSetlistSongSummary?
         get() = setlist?.songs?.getOrNull(viewedSongIndex)
@@ -229,6 +275,18 @@ class JellySyncClient(
     val transportClock: StateFlow<TransportClockState> = _transportClock.asStateFlow()
 
     val progressClock = SectionProgressClock()
+    private val _preScrollSectionId = MutableStateFlow<String?>(null)
+    val preScrollSectionId: StateFlow<String?> = _preScrollSectionId.asStateFlow()
+
+    val sectionTransitionDuration: Double
+        get() {
+            val state = _uiState.value
+            val rawBPM = if (state.liveBPM > 20.0) state.liveBPM else (state.currentViewedSong?.bpm ?: 120.0)
+            val effectiveBPM = maxOf(20.0, rawBPM)
+            val den = liveTimeSignatureDenominator.coerceAtLeast(1)
+            val halfBeat = (60.0 / effectiveBPM) * (4.0 / den.toDouble()) * 0.5
+            return halfBeat.coerceIn(0.28, 0.55)
+        }
 
     private var webSocket: WebSocket? = null
     private var reconnectJob: Job? = null
@@ -340,6 +398,8 @@ class JellySyncClient(
         val nextLooping = practiceEngine.isLoopingSection.value
         val nextLoopMode = if (nextLooping) "infinite" else "none"
         val nextLoopedId = practiceEngine.activeLoopSection.value?.id
+        val nextEnqueuedId = practiceEngine.queuedSection.value?.id
+        val nextEnqueuedName = practiceEngine.queuedSection.value?.name
 
         val sections = song.sections
         val activeIdx = sections.indexOfFirst { sec ->
@@ -366,6 +426,8 @@ class JellySyncClient(
             cur.isLoopActive != nextLooping ||
             cur.loopMode != nextLoopMode ||
             cur.loopedSectionId != nextLoopedId ||
+            cur.enqueuedSectionId != nextEnqueuedId ||
+            cur.enqueuedSectionName != nextEnqueuedName ||
             cur.activeSectionId != nextActiveId ||
             cur.nextSectionId != nextNextId
         ) {
@@ -376,9 +438,14 @@ class JellySyncClient(
                 isLoopActive = nextLooping,
                 loopMode = nextLoopMode,
                 loopedSectionId = nextLoopedId,
+                enqueuedSectionId = nextEnqueuedId,
+                enqueuedSectionName = nextEnqueuedName,
                 activeSectionId = nextActiveId,
                 nextSectionId = nextNextId,
             )
+            if (_preScrollSectionId.value == nextActiveId) {
+                _preScrollSectionId.value = null
+            }
         }
 
         val activeSection = if (activeIdx >= 0) sections[activeIdx] else null
@@ -395,16 +462,15 @@ class JellySyncClient(
             )
         }
         progressClock.bpm = effectiveBPM
-        progressClock.playbackRate = speed
         progressClock.timeSignatureNumerator = nextTSNum
         progressClock.timeSignatureDenominator = nextTSDen
-        if (!isPlaying ||
-            progressClock.songTimeAnchorNanos == 0L ||
-            abs(time - progressClock.currentEstimatedSongTime(nowNanos)) > 0.15
-        ) {
-            progressClock.syncTransportTime(time, nowNanos)
+        val est = progressClock.currentEstimatedSongTime(nowNanos)
+        val needsDiscontinuity = !isPlaying || progressClock.songTimeAnchorNanos == 0L || abs(time - est) > 0.25
+        if (needsDiscontinuity || abs(time - est) > 0.08 || abs(progressClock.playbackRate - speed) > 0.005) {
+            progressClock.syncLocalPracticeTime(time, speed, needsDiscontinuity)
         }
         updateSectionBarProgress()
+        updatePreScrollSection(time, sections, speed)
     }
 
     private fun computePracticeBarBeat(
@@ -516,21 +582,33 @@ class JellySyncClient(
 
     fun chartFor(song: ChartSetlistSongSummary, state: JellyUiState = _uiState.value): SongChart? {
         activeVariant(song, state)?.let { v ->
-            state.variantChartsById[v.id]?.let { return it }
+            if (!v.isDefault) {
+                state.variantChartsById[v.id]?.let { return it }
+            } else {
+                return state.chartsBySongId[song.songId] ?: state.variantChartsById[v.id]
+            }
         }
         return state.chartsBySongId[song.songId]
     }
 
     fun pdfFileFor(song: ChartSetlistSongSummary, state: JellyUiState = _uiState.value): File? {
         activeVariant(song, state)?.let { v ->
-            state.variantPdfFilesById[v.id]?.let { return it }
+            if (!v.isDefault) {
+                state.variantPdfFilesById[v.id]?.let { return it }
+            } else {
+                return state.pdfFilesBySongId[song.songId] ?: state.variantPdfFilesById[v.id]
+            }
         }
         return state.pdfFilesBySongId[song.songId]
     }
 
     fun musicXmlFor(song: ChartSetlistSongSummary, state: JellyUiState = _uiState.value): ByteArray? {
         activeVariant(song, state)?.let { v ->
-            state.variantMusicXmlById[v.id]?.let { return it }
+            if (!v.isDefault) {
+                state.variantMusicXmlById[v.id]?.let { return it }
+            } else {
+                return state.musicXmlBySongId[song.songId] ?: state.variantMusicXmlById[v.id]
+            }
         }
         return state.musicXmlBySongId[song.songId]
     }
@@ -704,6 +782,57 @@ class JellySyncClient(
         )
     }
 
+    fun purgeExpiredPracticeAudio(includeAllPast: Boolean = false): Int {
+        val days = _uiState.value.settings.autoPurgePracticeDays
+        if (!includeAllPast && days <= 0) return 0
+
+        val startOfToday = CloudFolderSyncManager.startOfTodayMillis()
+        val cutoff = if (includeAllPast) {
+            startOfToday
+        } else {
+            java.util.Calendar.getInstance().apply {
+                timeInMillis = startOfToday
+                add(java.util.Calendar.DAY_OF_YEAR, -days)
+            }.timeInMillis
+        }
+
+        val activeId = _uiState.value.activePracticeSetlistId
+        var purged = 0
+        for (setlistId in practiceStore.availableSetlistIds.value) {
+            if (setlistId == activeId) continue
+
+            val cloudEntry = cloudSync.cloudSetlists.value.firstOrNull { it.setlistId == setlistId }
+            val localSet = libraryStore.setlists.value.firstOrNull { it.id == setlistId }
+            val effectiveMillis = when {
+                cloudEntry != null -> CloudFolderSyncManager.effectiveSetlistDateMillis(
+                    scheduledDateIso = cloudEntry.scheduledDate,
+                    setlistName = cloudEntry.setlistName,
+                    fallbackMillis = CloudFolderSyncManager.parseIsoDateMillis(cloudEntry.updatedAt) ?: System.currentTimeMillis(),
+                )
+                localSet != null -> localSet.scheduledDateMs ?: CloudFolderSyncManager.effectiveSetlistDateMillis(
+                    scheduledDateIso = null,
+                    setlistName = localSet.name,
+                    fallbackMillis = localSet.updatedAtMs,
+                )
+                else -> {
+                    val manifest = practiceStore.manifest(setlistId)
+                    val mod = practiceStore.manifestFile(setlistId).lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                    CloudFolderSyncManager.effectiveSetlistDateMillis(
+                        scheduledDateIso = null,
+                        setlistName = manifest?.setlistName.orEmpty(),
+                        fallbackMillis = mod,
+                    )
+                }
+            }
+
+            if (effectiveMillis < cutoff) {
+                practiceStore.deletePracticeAudio(setlistId)
+                purged += 1
+            }
+        }
+        return purged
+    }
+
     fun connect(host: String, port: Int, displayName: String? = null, passcode: String? = null) {
         exitPracticeMode()
         _uiState.value = _uiState.value.copy(stageSource = StageSource.Live)
@@ -818,7 +947,17 @@ class JellySyncClient(
         applyBuiltPayload(payload, StageSource.LibrarySong(entry.id), initialIndex = 0, practiceSetlistId = null)
     }
 
-    fun openLocalSetlist(setlist: LocalSetlist, initialIndex: Int = 0) {
+    private fun firstChartedSongIndex(
+        songs: List<ChartSetlistSongSummary>,
+        state: JellyUiState,
+    ): Int {
+        val visibleIdx = songs.indexOfFirst { !isSongSkipped(it, state) && songHasChart(it, state) }
+        if (visibleIdx >= 0) return visibleIdx
+        val anyIdx = songs.indexOfFirst { songHasChart(it, state) }
+        return if (anyIdx >= 0) anyIdx else 0
+    }
+
+    fun openLocalSetlist(setlist: LocalSetlist, initialIndex: Int? = null) {
         val hasPractice = practiceStore.hasPracticeAudio(setlist.id)
         val practiceManifest = if (hasPractice) practiceStore.manifest(setlist.id) else null
         val payload = libraryStore.buildSetlistPayload(setlist, practiceManifest)
@@ -836,26 +975,56 @@ class JellySyncClient(
     }
 
     fun openCloudSetlist(entry: JellyCloudSetlistIndexEntry) {
-        practiceEngine.stopAndUnload()
+        exitPracticeMode()
         scope.launch {
             val bundle = cloudSync.loadCloudBundle(entry) ?: return@launch
             val saved = libraryStore.importBundle(bundle)
-            val payload = libraryStore.buildSetlistPayload(saved)
-            applyBuiltPayload(payload, StageSource.CloudSet(entry.setlistId), initialIndex = 0, practiceSetlistId = null)
+            val hasPractice = practiceStore.hasPracticeAudio(entry.setlistId)
+            val practiceManifest = if (hasPractice) practiceStore.manifest(entry.setlistId) else null
+            val payload = libraryStore.buildSetlistPayload(saved, practiceManifest)
+            applyBuiltPayload(
+                payload = payload,
+                source = StageSource.CloudSet(entry.setlistId),
+                initialIndex = null,
+                practiceSetlistId = if (hasPractice) entry.setlistId else null,
+            )
+            if (hasPractice) {
+                loadPracticeAudioForCurrentSongIfAvailable()
+            } else {
+                practiceEngine.stopAndUnload()
+            }
         }
+    }
+
+    suspend fun refreshOpenCloudSetIfIdle() {
+        val cur = _uiState.value
+        val source = cur.stageSource as? StageSource.CloudSet ?: return
+        if (practiceEngine.isPlaying.value) return
+        val entry = cloudSync.cloudSetlists.value.firstOrNull { it.setlistId == source.id } ?: return
+        val preservedIndex = cur.viewedSongIndex
+        val bundle = cloudSync.loadCloudBundle(entry) ?: return
+        val saved = libraryStore.importBundle(bundle)
+        val hasPractice = practiceStore.hasPracticeAudio(entry.setlistId)
+        val practiceManifest = if (hasPractice) practiceStore.manifest(entry.setlistId) else null
+        val payload = libraryStore.buildSetlistPayload(saved, practiceManifest)
+        applyBuiltPayload(
+            payload = payload,
+            source = StageSource.CloudSet(entry.setlistId),
+            initialIndex = preservedIndex,
+            practiceSetlistId = if (hasPractice) entry.setlistId else null,
+        )
     }
 
     private fun applyBuiltPayload(
         payload: BuiltSetlistPayload,
         source: StageSource,
-        initialIndex: Int,
+        initialIndex: Int?,
         practiceSetlistId: String?,
     ) {
         predictiveNextSongId = null
         stopLocalClock()
         val cur = _uiState.value
-        val clampedIdx = if (payload.response.songs.isEmpty()) 0 else initialIndex.coerceIn(0, payload.response.songs.lastIndex)
-        _uiState.value = cur.copy(
+        val updatedState = cur.copy(
             stageSource = source,
             activePracticeSetlistId = practiceSetlistId,
             isPracticeMixerOpen = if (practiceSetlistId == null) false else cur.isPracticeMixerOpen,
@@ -866,13 +1035,19 @@ class JellySyncClient(
             variantChartsById = cur.variantChartsById + payload.variantCharts,
             variantPdfFilesById = cur.variantPdfFilesById + payload.variantPdfFiles,
             variantMusicXmlById = cur.variantMusicXmlById + payload.variantMusicXmls,
-            viewedSongIndex = clampedIdx,
             isFollowingLive = false,
             activeSectionId = null,
             nextSectionId = null,
             enqueuedSectionId = null,
             enqueuedSectionName = null,
         )
+        val clampedIdx = if (payload.response.songs.isEmpty()) {
+            0
+        } else {
+            initialIndex?.coerceIn(0, payload.response.songs.lastIndex)
+                ?: firstChartedSongIndex(payload.response.songs, updatedState)
+        }
+        _uiState.value = updatedState.copy(viewedSongIndex = clampedIdx)
         applySongMetadataDefaults()
     }
 
@@ -920,11 +1095,13 @@ class JellySyncClient(
     }
 
     fun importPracticeArchiveStream(inputStream: InputStream): String {
-        val (bundle, manifest) = practiceStore.importJellyPracticeArchive(inputStream)
+        val imported = practiceStore.importJellyPracticeArchive(inputStream)
         val savedSet = libraryStore.importBundle(
-            bundle = bundle,
-            preservingSetlistId = manifest.setlistId,
-            practiceManifest = manifest,
+            bundle = imported.bundle,
+            preservingSetlistId = imported.manifest.setlistId,
+            practiceManifest = imported.manifest,
+            pdfsBySongId = imported.pdfsBySongId,
+            variantPdfsById = imported.variantPdfsById,
         )
         openLocalSetlist(savedSet, initialIndex = 0)
         return "Imported practice set \"${savedSet.name}\""
@@ -936,11 +1113,13 @@ class JellySyncClient(
 
         var lastSummary = ""
         for ((_, bytes) in practiceFiles) {
-            val (bundle, manifest) = practiceStore.importJellyPracticeArchive(bytes)
+            val imported = practiceStore.importJellyPracticeArchive(bytes)
             val savedSet = libraryStore.importBundle(
-                bundle = bundle,
-                preservingSetlistId = manifest.setlistId,
-                practiceManifest = manifest,
+                bundle = imported.bundle,
+                preservingSetlistId = imported.manifest.setlistId,
+                practiceManifest = imported.manifest,
+                pdfsBySongId = imported.pdfsBySongId,
+                variantPdfsById = imported.variantPdfsById,
             )
             openLocalSetlist(savedSet, initialIndex = 0)
             lastSummary = "Imported practice set \"${savedSet.name}\""
@@ -1430,6 +1609,9 @@ class JellySyncClient(
                         enqueuedSectionId = if (state.enqueuedSectionId == event.sectionId) null else state.enqueuedSectionId,
                         enqueuedSectionName = if (state.enqueuedSectionId == event.sectionId) null else state.enqueuedSectionName,
                     )
+                    if (_preScrollSectionId.value == event.sectionId) {
+                        _preScrollSectionId.value = null
+                    }
                     updateSectionBarProgress()
                 }
             }
@@ -1453,8 +1635,10 @@ class JellySyncClient(
                         loopMode = event.loopMode,
                         loopedSectionId = event.loopedSectionId,
                     )
+                    if (event.isLoopActive) _preScrollSectionId.value = null
                 } else if (state.isFollowingLive && event.isLoopActive && predictiveNextSongId != null) {
                     predictiveNextSongId = null
+                    _preScrollSectionId.value = null
                     _uiState.value = state.copy(
                         isLoopActive = true,
                         loopMode = event.loopMode,
@@ -1547,6 +1731,7 @@ class JellySyncClient(
                         receivedAtNanos = nowNanos,
                     )
                     updateSectionBarProgress()
+                    updatePreScrollSection(event.currentTime, state.currentViewedSong?.sections.orEmpty())
                     startLocalClock()
                 } else {
                     stopLocalClock()
@@ -1681,10 +1866,28 @@ class JellySyncClient(
         }
     }
 
+    private fun updatedDefaultVariantCharts(
+        state: JellyUiState,
+        songId: String,
+        chart: SongChart,
+    ): Map<String, SongChart> {
+        val songs = state.liveSessionSetlist?.songs.orEmpty() + state.setlist?.songs.orEmpty()
+        val defaultIds = songs.filter { it.songId == songId }
+            .mapNotNull { s -> s.chartVariants.firstOrNull { it.isDefault }?.id }
+        if (defaultIds.isEmpty()) return state.variantChartsById
+        val next = state.variantChartsById.toMutableMap()
+        for (id in defaultIds) {
+            next[id] = chart
+        }
+        return next
+    }
+
     private suspend fun ensureChartLoaded(songId: String, revisionHash: String?, hasPdfHint: Boolean?) {
         store.loadCachedChart(songId, revisionHash)?.let { cached ->
+            val updatedVariants = updatedDefaultVariantCharts(_uiState.value, songId, cached)
             _uiState.value = _uiState.value.copy(
-                chartsBySongId = _uiState.value.chartsBySongId + (songId to cached)
+                chartsBySongId = _uiState.value.chartsBySongId + (songId to cached),
+                variantChartsById = updatedVariants,
             )
             when (cached.sourceFormat) {
                 ChartSourceFormat.PDF -> {
@@ -1719,8 +1922,10 @@ class JellySyncClient(
             } ?: return
             val chart = json.decodeFromString<SongChart>(body)
             store.saveCachedChart(chart, songId)
+            val updatedVariants = updatedDefaultVariantCharts(_uiState.value, songId, chart)
             _uiState.value = _uiState.value.copy(
-                chartsBySongId = _uiState.value.chartsBySongId + (songId to chart)
+                chartsBySongId = _uiState.value.chartsBySongId + (songId to chart),
+                variantChartsById = updatedVariants,
             )
             when (chart.sourceFormat) {
                 ChartSourceFormat.PDF -> fetchPdf(songId)
@@ -1914,9 +2119,11 @@ class JellySyncClient(
         clockJob?.cancel()
         clockJob = null
         clockAnchor = null
+        _preScrollSectionId.value = null
         progressClock.resetTimeAnchor()
         progressClock.activeSectionStartTime = null
         progressClock.activeSectionDuration = null
+        progressClock.activeSectionFillDuration = null
         val cur = _transportClock.value
         if (cur.sectionBar != 0 || cur.sectionTotalBars != 0) {
             _transportClock.value = cur.copy(sectionBar = 0, sectionTotalBars = 0)
@@ -1933,6 +2140,7 @@ class JellySyncClient(
         if (!curClock.isPlaying || (!state.isFollowingLive && !state.isPracticeModeActive) || (state.stageSource != StageSource.Live && !state.isPracticeModeActive) || song == null || sec == null) {
             progressClock.activeSectionStartTime = null
             progressClock.activeSectionDuration = null
+            progressClock.activeSectionFillDuration = null
             if (curClock.sectionBar != 0 || curClock.sectionTotalBars != 0) {
                 _transportClock.value = curClock.copy(sectionBar = 0, sectionTotalBars = 0)
             }
@@ -1945,11 +2153,23 @@ class JellySyncClient(
         val end = sec.endTime
 
         if (start != null && end != null && end > start) {
+            val duration = end - start
             progressClock.activeSectionStartTime = start
-            progressClock.activeSectionDuration = end - start
+            progressClock.activeSectionDuration = duration
+            val secIdx = song.sections.indexOfFirst { it.id == secId }
+            val hasUpcomingTarget = !state.isLoopActive && (state.enqueuedSectionId != null || (secIdx >= 0 && secIdx + 1 < song.sections.size))
+            progressClock.activeSectionFillDuration = if (hasUpcomingTarget) {
+                val speed = if (state.isPracticeModeActive) practiceEngine.mixState.value.playbackSpeed else 1.0
+                val songTimeLead = sectionTransitionDuration * speed.coerceIn(0.25, 2.0)
+                val effectiveLead = minOf(songTimeLead, maxOf(0.08, duration * 0.4))
+                maxOf(0.15, duration - effectiveLead)
+            } else {
+                duration
+            }
         } else {
             progressClock.activeSectionStartTime = null
             progressClock.activeSectionDuration = null
+            progressClock.activeSectionFillDuration = null
         }
 
         val totalBars: Int
@@ -1994,6 +2214,38 @@ class JellySyncClient(
         }
     }
 
+    private fun updatePreScrollSection(
+        currentTime: Double,
+        sections: List<ArrangementSectionRef>,
+        playbackSpeed: Double = 1.0,
+    ) {
+        val state = _uiState.value
+        val activeId = state.activeSectionId
+        val activeIdx = if (activeId != null) sections.indexOfFirst { it.id == activeId } else -1
+        val activeStart = if (activeIdx >= 0) sections[activeIdx].startTime else null
+        val activeEnd = if (activeIdx >= 0) sections[activeIdx].endTime else null
+
+        if (!_transportClock.value.isPlaying || state.isLoopActive || activeId == null || activeStart == null || activeEnd == null || activeEnd <= activeStart) {
+            if (_preScrollSectionId.value != null) _preScrollSectionId.value = null
+            return
+        }
+
+        val targetId = state.enqueuedSectionId ?: sections.getOrNull(activeIdx + 1)?.id
+        if (targetId == null || targetId == activeId) {
+            if (_preScrollSectionId.value != null) _preScrollSectionId.value = null
+            return
+        }
+
+        val songTimeLead = sectionTransitionDuration * playbackSpeed.coerceIn(0.25, 2.0)
+        val effectiveLead = minOf(songTimeLead, maxOf(0.08, (activeEnd - activeStart) * 0.4))
+        val remaining = activeEnd - currentTime
+        if (remaining <= effectiveLead && remaining > -0.30) {
+            if (_preScrollSectionId.value != targetId) _preScrollSectionId.value = targetId
+        } else if (_preScrollSectionId.value != null) {
+            _preScrollSectionId.value = null
+        }
+    }
+
     private fun beatDuration(anchor: ClockAnchor): Double {
         if (anchor.bpm <= 20.0) return 0.5
         return (60.0 / anchor.bpm) * (4.0 / anchor.timeSigDenominator.coerceAtLeast(1))
@@ -2025,6 +2277,19 @@ class JellySyncClient(
             val nextBeatIndex = floor((elapsed - BEAT_FALLBACK_GRACE_SECONDS).coerceAtLeast(0.0) / bd) + 1.0
             val nextBeatTime = nextBeatIndex * bd + BEAT_FALLBACK_GRACE_SECONDS
             nextDelay = minOf(nextDelay, (nextBeatTime - elapsed + 0.003).coerceAtLeast(0.015))
+        }
+        if (!state.isLoopActive) {
+            val activeId = state.activeSectionId
+            val activeSec = if (activeId != null) state.currentViewedSong?.sections?.firstOrNull { it.id == activeId } else null
+            val activeStart = activeSec?.startTime
+            val activeEnd = activeSec?.endTime
+            if (activeStart != null && activeEnd != null && activeEnd > activeStart && (state.enqueuedSectionId != null || state.nextSectionId != null)) {
+                val effectiveLead = minOf(sectionTransitionDuration, maxOf(0.08, (activeEnd - activeStart) * 0.4))
+                val untilPreScroll = (activeEnd - effectiveLead) - (anchor.currentTime + elapsed)
+                if (untilPreScroll > 0.005) {
+                    nextDelay = minOf(nextDelay, untilPreScroll + 0.003)
+                }
+            }
         }
         if (!state.isLoopActive && state.enqueuedSectionId == null) {
             val nextId = state.nextSectionId
@@ -2108,9 +2373,14 @@ class JellySyncClient(
                         activeSectionId = nextId,
                         nextSectionId = sections.getOrNull(nextIdx + 1)?.id,
                     )
+                    if (_preScrollSectionId.value == nextId) {
+                        _preScrollSectionId.value = null
+                    }
+                    updateSectionBarProgress()
                 }
             }
         }
+        updatePreScrollSection(anchor.currentTime + elapsed, _uiState.value.currentViewedSong?.sections.orEmpty())
     }
 
     companion object {

@@ -55,6 +55,7 @@ data class LocalSetlist(
     val name: String,
     val items: List<LocalSetlistItem> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val scheduledDateMs: Long? = null,
 )
 
 data class BuiltSetlistPayload(
@@ -93,6 +94,95 @@ class LibraryStore(context: Context) {
 
     init {
         loadFromDisk()
+        deduplicateLibrary()
+    }
+
+    private fun normalizedKey(s: String): String =
+        s.lowercase().filter { it.isLetterOrDigit() }
+
+    private fun songsMatch(a: LibrarySongEntry, b: LibrarySongEntry): Boolean {
+        if (a.id == b.id) return true
+        if (a.sourceSongId != null && (a.sourceSongId == b.sourceSongId || a.sourceSongId == b.id)) return true
+        if (b.sourceSongId != null && b.sourceSongId == a.id) return true
+        val ta = normalizedKey(a.title)
+        val tb = normalizedKey(b.title)
+        if (ta.isEmpty() || ta == "untitled" || ta != tb) return false
+        val aa = normalizedKey(a.artist)
+        val ab = normalizedKey(b.artist)
+        return aa.isEmpty() || ab.isEmpty() || aa == ab
+    }
+
+    fun deduplicateLibrary() {
+        val current = _songs.value
+        if (current.size <= 1) return
+
+        val groups = mutableListOf<MutableList<LibrarySongEntry>>()
+        for (entry in current) {
+            val matchGroup = groups.firstOrNull { group -> group.any { songsMatch(it, entry) } }
+            if (matchGroup != null) {
+                matchGroup.add(entry)
+            } else {
+                groups.add(mutableListOf(entry))
+            }
+        }
+        if (groups.none { it.size > 1 }) return
+
+        val kept = mutableListOf<LibrarySongEntry>()
+        val idRemap = mutableMapOf<String, String>()
+        val removedIds = mutableListOf<String>()
+
+        for (group in groups) {
+            if (group.size == 1) {
+                kept.add(group[0])
+                continue
+            }
+            val sorted = group.sortedWith(
+                compareByDescending<LibrarySongEntry> { it.updatedAtMs }
+                    .thenByDescending { it.sourceSongId != null }
+                    .thenByDescending { it.hasPdf }
+            )
+            var keeper = sorted[0]
+            for (dup in sorted.drop(1)) {
+                idRemap[dup.id] = keeper.id
+                removedIds.add(dup.id)
+                if (keeper.sourceSongId == null && dup.sourceSongId != null) {
+                    keeper = keeper.copy(sourceSongId = dup.sourceSongId)
+                }
+                if (keeper.artist.isBlank() && dup.artist.isNotBlank()) {
+                    keeper = keeper.copy(artist = dup.artist)
+                }
+            }
+            kept.add(keeper)
+        }
+
+        _songs.value = kept.sortedBy { it.title.lowercase() }
+        saveSongsToDisk()
+
+        var setlistsChanged = false
+        val updatedSets = _setlists.value.map { setlist ->
+            val newItems = setlist.items.map { item ->
+                val mapped = idRemap[item.librarySongId]
+                if (mapped != null) {
+                    setlistsChanged = true
+                    item.copy(librarySongId = mapped)
+                } else {
+                    item
+                }
+            }
+            setlist.copy(items = newItems)
+        }
+        if (setlistsChanged) {
+            _setlists.value = updatedSets
+            saveSetlistsToDisk()
+        }
+
+        for (remId in removedIds) {
+            runCatching {
+                chartFile(remId).delete()
+                pdfFile(remId).delete()
+                musicXmlFile(remId).delete()
+            }
+        }
     }
 
     private fun loadFromDisk() {
@@ -158,8 +248,22 @@ class LibraryStore(context: Context) {
         variantMusicXmls: Map<String, ByteArray> = emptyMap(),
     ): LibrarySongEntry {
         val current = _songs.value.toMutableList()
-        val existingIdx = current.indexOfFirst {
-            it.id == songId || (sourceSongId != null && it.sourceSongId == sourceSongId)
+        val normTitleKey = normalizedKey(chart.title.ifBlank { "Untitled" })
+        val normArtistKey = normalizedKey(chart.artist)
+        val existingIdx = current.indexOfFirst { existing ->
+            if (existing.id == songId) return@indexOfFirst true
+            if (sourceSongId != null && (existing.sourceSongId == sourceSongId || existing.id == sourceSongId)) {
+                return@indexOfFirst true
+            }
+            if (existing.sourceSongId == songId) return@indexOfFirst true
+            if (normTitleKey.isNotEmpty() && normTitleKey != "untitled" &&
+                normalizedKey(existing.title) == normTitleKey) {
+                val exArtistKey = normalizedKey(existing.artist)
+                if (normArtistKey.isEmpty() || exArtistKey.isEmpty() || exArtistKey == normArtistKey) {
+                    return@indexOfFirst true
+                }
+            }
+            false
         }
         val targetId = if (existingIdx >= 0) current[existingIdx].id else songId
 
@@ -186,7 +290,7 @@ class LibraryStore(context: Context) {
             id = targetId,
             sourceSongId = sourceSongId ?: (if (existingIdx >= 0) current[existingIdx].sourceSongId else null),
             title = chart.title.ifBlank { "Untitled" },
-            artist = chart.artist,
+            artist = chart.artist.ifBlank { if (existingIdx >= 0) current[existingIdx].artist else "" },
             baseKey = chart.baseKey.ifBlank { "C" },
             bpm = bpm,
             timeSignatureNumerator = timeSigNum.coerceAtLeast(1),
@@ -326,6 +430,8 @@ class LibraryStore(context: Context) {
         bundle: JellySetlistBundle,
         preservingSetlistId: String? = null,
         practiceManifest: PracticeSetManifest? = null,
+        pdfsBySongId: Map<String, ByteArray> = emptyMap(),
+        variantPdfsById: Map<String, ByteArray> = emptyMap(),
     ): LocalSetlist {
         val items = mutableListOf<LocalSetlistItem>()
         for (song in bundle.songs) {
@@ -336,16 +442,21 @@ class LibraryStore(context: Context) {
                 baseKey = song.originalKey,
                 sourceFormat = if (song.hasPdf) ChartSourceFormat.PDF else ChartSourceFormat.STRUCTURED,
             )
+            val defaultVarId = (song.chartVariants.firstOrNull { it.isDefault } ?: song.chartVariants.firstOrNull())?.id
             val pdfBytes = bundle.pdfs[song.songId]?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+                ?: pdfsBySongId[song.songId.lowercase()]
+                ?: pdfsBySongId[song.songId]
+                ?: defaultVarId?.let { variantPdfsById[it.lowercase()] ?: variantPdfsById[it] }
             val xmlBytes = bundle.musicXml[song.songId]?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
             val vCharts = mutableMapOf<String, SongChart>()
             val vPdfs = mutableMapOf<String, ByteArray>()
             val vXmls = mutableMapOf<String, ByteArray>()
             for (v in song.chartVariants) {
                 bundle.variantCharts[v.id]?.let { vCharts[v.id] = it }
-                bundle.variantPdfs[v.id]?.let { b64 ->
-                    runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()?.let { vPdfs[v.id] = it }
-                }
+                val vp = bundle.variantPdfs[v.id]?.let { b64 ->
+                    runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                } ?: variantPdfsById[v.id.lowercase()] ?: variantPdfsById[v.id]
+                if (vp != null) vPdfs[v.id] = vp
                 bundle.variantMusicXml[v.id]?.let { b64 ->
                     runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()?.let { vXmls[v.id] = it }
                 }

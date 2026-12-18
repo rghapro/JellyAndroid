@@ -94,6 +94,7 @@ data class FormattedChord(
         get() {
             if (!isNashville) return quality
             if (quality == "m") return "m"
+            if (quality == "maj") return "maj"
             val lower = quality.lowercase()
             if (quality.startsWith("m") && !lower.startsWith("maj") && !lower.startsWith("min")) {
                 return "m"
@@ -125,6 +126,9 @@ object ChordFormatter {
         8 to "6", 9 to "#6", 10 to "7", 11 to "#7",
     )
 
+    private val majorKeyMinorDegrees = setOf("2", "3", "6")
+    private val minorKeyMinorDegrees = setOf("1", "4", "5")
+
     fun formatParts(
         chord: ParsedChord,
         fromKey: MusicalKey,
@@ -140,9 +144,11 @@ object ChordFormatter {
                 val bassDegree = chord.bass?.let { bass ->
                     table[fromKey.root.semitonesTo(bass)] ?: "1"
                 }
+                val minorDegrees = if (fromKey.isMinor) minorKeyMinorDegrees else majorKeyMinorDegrees
+                val effectiveQuality = if (chord.quality.isEmpty() && rootDegree in minorDegrees) "maj" else chord.quality
                 FormattedChord(
                     root = rootDegree,
-                    quality = chord.quality,
+                    quality = effectiveQuality,
                     bass = bassDegree,
                     isNashville = true,
                 )

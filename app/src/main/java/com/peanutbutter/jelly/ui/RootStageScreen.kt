@@ -42,10 +42,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -82,6 +86,10 @@ object JellyTheme {
     val pbRed = Color(0xFFFA5966)
     val pbGoldChordDark = Color(0xFFFCC747)
     val pbGoldChordLight = Color(0xFFC26105)
+    val pbQueuedCyan = Color(0xFF40D9FF)
+    val pbQueuedFillFlash = Color(0xFF33BFFA)
+    val pbQueuedFillRest = Color(0xFF1F99E6)
+    val pbQueuedPillRest = Color(0xFF1F80B3)
 
     fun stageBackground(theme: StageTheme): Color = when (theme) {
         StageTheme.STUDIO -> Color(0xFF141518)
@@ -215,11 +223,41 @@ fun RootStageScreen(
         isInitialWarmupActive = false
     }
 
+    val cloudLinked by syncClient.cloudSync.isLinked.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     LaunchedEffect(Unit) {
+        syncClient.purgeExpiredPracticeAudio()
         if (syncClient.cloudSync.isLinked.value) {
-            syncClient.cloudSync.syncNow()
+            syncClient.cloudSync.syncNow(forceRefresh = false, silent = true)
+            syncClient.refreshOpenCloudSetIfIdle()
+            syncClient.purgeExpiredPracticeAudio()
         }
         syncClient.updateManager.checkForUpdates(silent = true)
+    }
+
+    DisposableEffect(lifecycleOwner, cloudLinked) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && cloudLinked) {
+                scope.launch {
+                    syncClient.cloudSync.syncNow(forceRefresh = false, silent = true)
+                    syncClient.refreshOpenCloudSetIfIdle()
+                    syncClient.purgeExpiredPracticeAudio()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(cloudLinked) {
+        if (!cloudLinked) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(180_000L)
+            syncClient.cloudSync.syncNow(forceRefresh = false, silent = true)
+            syncClient.refreshOpenCloudSetIfIdle()
+            syncClient.purgeExpiredPracticeAudio()
+        }
     }
 
     var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
@@ -227,6 +265,17 @@ fun RootStageScreen(
 
     LaunchedEffect(incomingImportUri) {
         val uri = incomingImportUri ?: return@LaunchedEffect
+        if (uri.scheme.equals("jelly", ignoreCase = true) && uri.host.equals("gdrive", ignoreCase = true)) {
+            val folderParam = uri.getQueryParameter("folder").orEmpty()
+            val nameParam = uri.getQueryParameter("name")
+            if (syncClient.cloudSync.linkGoogleDriveFolder(folderParam, nameParam)) {
+                syncClient.cloudSync.syncNow(forceRefresh = true)
+            } else {
+                importError = syncClient.cloudSync.lastError.value ?: "Invalid Google Drive folder link."
+            }
+            onClearIncomingImportUri()
+            return@LaunchedEffect
+        }
         try {
             val fileName = queryFileName(context, uri) ?: "import.jellyset"
             if (fileName.endsWith(".jellypractice", ignoreCase = true)) {

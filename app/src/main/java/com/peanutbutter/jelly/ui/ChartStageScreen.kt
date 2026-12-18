@@ -6,8 +6,16 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed as lazyRowItemsIndexed
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -74,6 +82,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -127,6 +136,7 @@ import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
@@ -327,18 +337,26 @@ fun ChartStageScreen(
                         }
 
                         Column(modifier = Modifier.fillMaxSize()) {
+                            val preScrollSectionId by syncClient.preScrollSectionId.collectAsState()
+                            val transportClock by syncClient.transportClock.collectAsState()
                             SectionPillsStrip(
+                                syncClient = syncClient,
                                 resolvedSections = resolvedSections,
                                 activeSectionId = if (isPlaybackActive) uiState.activeSectionId else null,
                                 enqueuedSectionId = if (isPlaybackActive) uiState.enqueuedSectionId else null,
                                 nextSectionId = if (isPlaybackActive) uiState.nextSectionId else null,
+                                isPlaying = isPlaybackActive && transportClock.isPlaying,
                                 theme = theme,
                                 onSelectSection = { secId ->
-                                    manualScrollSectionId = secId
                                     if (uiState.isPracticeModeActive && isViewedPage) {
-                                        resolvedSections.firstOrNull { it.arrangementSection.id == secId }?.let {
-                                            syncClient.practiceEngine.jumpToSection(it.arrangementSection)
+                                        if (!syncClient.practiceEngine.isPlaying.value) {
+                                            manualScrollSectionId = secId
                                         }
+                                        resolvedSections.firstOrNull { it.arrangementSection.id == secId }?.let {
+                                            syncClient.practiceEngine.selectOrQueueSection(it.arrangementSection)
+                                        }
+                                    } else {
+                                        manualScrollSectionId = secId
                                     }
                                 },
                             )
@@ -348,7 +366,7 @@ fun ChartStageScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .background(Color(0xFFFF9800))
+                                            .background(JellyTheme.pbQueuedCyan)
                                             .padding(vertical = 8.dp),
                                         horizontalArrangement = Arrangement.Center,
                                         verticalAlignment = Alignment.CenterVertically,
@@ -395,6 +413,7 @@ fun ChartStageScreen(
                                         chart = pageChart,
                                         resolvedSections = resolvedSections,
                                         activeSectionId = if (isLiveFollowedPage) uiState.activeSectionId else null,
+                                        preScrollSectionId = if (isLiveFollowedPage) preScrollSectionId else null,
                                         manualScrollSectionId = if (isViewedPage) manualScrollSectionId else null,
                                         showAnnotations = uiState.settings.showAnnotations,
                                         isEditingInk = isEditingInk && isViewedPage,
@@ -997,53 +1016,113 @@ private fun TransportBeatBadge(
 }
 
 @Composable
+private fun rememberQueuedBeatFlash(
+    syncClient: JellySyncClient,
+    isActive: Boolean,
+    isPlaying: Boolean,
+): Boolean {
+    var flash by remember { mutableStateOf(false) }
+    LaunchedEffect(isActive, isPlaying) {
+        if (!isActive || !isPlaying) {
+            flash = false
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            withFrameNanos {
+                val next = syncClient.progressClock.isBeatFlashing(System.nanoTime(), isPlaying)
+                if (flash != next) flash = next
+            }
+        }
+    }
+    return flash
+}
+
+@Composable
 private fun SectionPillsStrip(
+    syncClient: JellySyncClient,
     resolvedSections: List<ResolvedChartSection>,
     activeSectionId: String?,
     enqueuedSectionId: String?,
     nextSectionId: String?,
+    isPlaying: Boolean,
     theme: StageTheme,
     onSelectSection: (String) -> Unit,
 ) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(activeSectionId, resolvedSections) {
+        val id = activeSectionId ?: return@LaunchedEffect
+        val idx = resolvedSections.indexOfFirst { it.arrangementSection.id == id }
+        if (idx >= 0) {
+            val offsetPx = -(listState.layoutInfo.viewportSize.width / 3)
+            listState.animateScrollToItem(index = idx, scrollOffset = offsetPx)
+        }
+    }
+
     Column {
-        Row(
+        LazyRow(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .background(JellyTheme.roadmapBackground(theme))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            for (item in resolvedSections) {
+            lazyRowItemsIndexed(
+                items = resolvedSections,
+                key = { idx, item -> "${item.arrangementSection.id}_$idx" },
+            ) { _, item ->
                 val secId = item.arrangementSection.id
                 val isActive = activeSectionId == secId
                 val isEnqueued = enqueuedSectionId == secId
                 val isNext = nextSectionId == secId
                 val pillColor = parseHexColor(item.arrangementSection.colorHex) ?: Color.Gray
-                val borderColor = when {
-                    isEnqueued -> JellyTheme.pbAmber
-                    isActive -> Color.White
-                    isNext -> JellyTheme.pbBlue
-                    else -> Color.Transparent
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(pillColor.copy(alpha = if (isActive) 1f else 0.42f))
-                        .border(
-                            width = if (isEnqueued || isActive) 2.dp else 1.5.dp,
-                            color = borderColor,
-                            shape = RoundedCornerShape(6.dp),
+                if (isEnqueued) {
+                    val beatFlash = rememberQueuedBeatFlash(syncClient, isActive = true, isPlaying = isPlaying)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (beatFlash) Color.White else JellyTheme.pbQueuedPillRest)
+                            .border(
+                                width = 2.dp,
+                                color = if (beatFlash) Color.White else JellyTheme.pbQueuedCyan,
+                                shape = RoundedCornerShape(6.dp),
+                            )
+                            .clickable { onSelectSection(secId) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = item.arrangementSection.abbreviation,
+                            color = if (beatFlash) Color.Black else Color.White,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 12.sp,
                         )
-                        .clickable { onSelectSection(secId) }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = item.arrangementSection.abbreviation,
-                        color = Color.White,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 12.sp,
-                    )
+                    }
+                } else {
+                    val borderColor = when {
+                        isActive -> Color.White
+                        isNext -> JellyTheme.pbBlue
+                        else -> Color.Transparent
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(pillColor.copy(alpha = if (isActive) 1f else 0.42f))
+                            .border(
+                                width = if (isActive) 2.dp else 1.5.dp,
+                                color = borderColor,
+                                shape = RoundedCornerShape(6.dp),
+                            )
+                            .clickable { onSelectSection(secId) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = item.arrangementSection.abbreviation,
+                            color = Color.White,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
             }
         }
@@ -1075,39 +1154,52 @@ private fun StructuredChartScrollView(
     val twoColumn = uiState.settings.twoColumnLayout
     val scrollState = rememberScrollState()
     val cardPositions = remember(songId) { mutableMapOf<String, Int>() }
+    val preScrollSectionId by syncClient.preScrollSectionId.collectAsState()
+    val transportClock by syncClient.transportClock.collectAsState()
+    var lastScrolledGroupId by remember(songId) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    fun scrollToArrangementSection(sectionId: String) {
+    fun scrollToArrangementSection(sectionId: String, force: Boolean = false) {
         val targetGroupId = groupedSections.firstOrNull { it.contains(sectionId) }?.id ?: sectionId
+        if (!force && targetGroupId == lastScrolledGroupId) return
         val targetY = cardPositions[targetGroupId] ?: return
+        lastScrolledGroupId = targetGroupId
+        val durationMs = (syncClient.sectionTransitionDuration * 1000.0).roundToInt().coerceIn(280, 550)
         scope.launch {
             scrollState.animateScrollTo(
                 value = (targetY - 18).coerceAtLeast(0),
-                animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                animationSpec = tween(durationMillis = durationMs, easing = EaseInOut),
             )
         }
     }
 
     LaunchedEffect(songId, twoColumn) {
+        lastScrolledGroupId = null
         scrollState.scrollTo(0)
+    }
+
+    LaunchedEffect(preScrollSectionId, uiState.isFollowingLive, uiState.isPracticeModeActive, isLiveActive) {
+        if (isLiveActive && (uiState.isFollowingLive || uiState.isPracticeModeActive)) {
+            preScrollSectionId?.let { scrollToArrangementSection(it, force = false) }
+        }
     }
 
     LaunchedEffect(uiState.activeSectionId, uiState.isFollowingLive, uiState.isPracticeModeActive, songId, isLiveActive) {
         if (isLiveActive && (uiState.isFollowingLive || uiState.isPracticeModeActive)) {
-            uiState.activeSectionId?.let { scrollToArrangementSection(it) }
+            uiState.activeSectionId?.let { scrollToArrangementSection(it, force = false) }
         }
     }
 
     LaunchedEffect(uiState.isPracticeMixerOpen, isViewedPage) {
         if (isViewedPage && uiState.isPracticeModeActive && uiState.isPracticeMixerOpen) {
-            uiState.activeSectionId?.let { scrollToArrangementSection(it) }
+            uiState.activeSectionId?.let { scrollToArrangementSection(it, force = true) }
         }
     }
 
     LaunchedEffect(manualScrollSectionId, isViewedPage) {
         if (!isViewedPage) return@LaunchedEffect
         manualScrollSectionId?.let {
-            scrollToArrangementSection(it)
+            scrollToArrangementSection(it, force = true)
             onClearManualScroll()
         }
     }
@@ -1135,11 +1227,17 @@ private fun StructuredChartScrollView(
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         for (group in leftColumn) {
+                            val isActive = isLiveActive && group.contains(uiState.activeSectionId)
+                            val isHighlighted = isLiveActive && group.contains(preScrollSectionId ?: uiState.activeSectionId)
                             SectionCard(
                                 syncClient = syncClient,
                                 group = group,
-                                isActive = isLiveActive && group.contains(uiState.activeSectionId),
+                                isActive = isActive,
+                                isHighlighted = isHighlighted,
+                                highlightDurationMs = (minOf(0.28, syncClient.sectionTransitionDuration) * 1000.0).roundToInt(),
                                 isEnqueued = isLiveActive && group.contains(uiState.enqueuedSectionId),
+                                isPlaying = isLiveActive && transportClock.isPlaying,
+                                activeSectionId = uiState.activeSectionId,
                                 activePartIndex = if (isLiveActive) group.activePartIndex(uiState.activeSectionId) else null,
                                 settings = uiState.settings,
                                 notationMode = uiState.settings.effectiveNotationMode(songId),
@@ -1152,7 +1250,7 @@ private fun StructuredChartScrollView(
                                     moveCardToColumn(syncClient, uiState, songId, groupedSections, group.id, targetCol)
                                 },
                                 onPracticeTap = if (uiState.isPracticeModeActive) {
-                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                    { syncClient.practiceEngine.selectOrQueueSection(group.primaryArrangementSection) }
                                 } else null,
                                 modifier = Modifier.onGloballyPositioned { coords ->
                                     cardPositions[group.id] = coords.positionInParent().y.roundToInt()
@@ -1165,11 +1263,17 @@ private fun StructuredChartScrollView(
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         for (group in rightColumn) {
+                            val isActive = isLiveActive && group.contains(uiState.activeSectionId)
+                            val isHighlighted = isLiveActive && group.contains(preScrollSectionId ?: uiState.activeSectionId)
                             SectionCard(
                                 syncClient = syncClient,
                                 group = group,
-                                isActive = isLiveActive && group.contains(uiState.activeSectionId),
+                                isActive = isActive,
+                                isHighlighted = isHighlighted,
+                                highlightDurationMs = (minOf(0.28, syncClient.sectionTransitionDuration) * 1000.0).roundToInt(),
                                 isEnqueued = isLiveActive && group.contains(uiState.enqueuedSectionId),
+                                isPlaying = isLiveActive && transportClock.isPlaying,
+                                activeSectionId = uiState.activeSectionId,
                                 activePartIndex = if (isLiveActive) group.activePartIndex(uiState.activeSectionId) else null,
                                 settings = uiState.settings,
                                 notationMode = uiState.settings.effectiveNotationMode(songId),
@@ -1182,7 +1286,7 @@ private fun StructuredChartScrollView(
                                     moveCardToColumn(syncClient, uiState, songId, groupedSections, group.id, targetCol)
                                 },
                                 onPracticeTap = if (uiState.isPracticeModeActive) {
-                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                    { syncClient.practiceEngine.selectOrQueueSection(group.primaryArrangementSection) }
                                 } else null,
                                 modifier = Modifier.onGloballyPositioned { coords ->
                                     cardPositions[group.id] = coords.positionInParent().y.roundToInt()
@@ -1201,11 +1305,17 @@ private fun StructuredChartScrollView(
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         for (group in groupedSections) {
+                            val isActive = isLiveActive && group.contains(uiState.activeSectionId)
+                            val isHighlighted = isLiveActive && group.contains(preScrollSectionId ?: uiState.activeSectionId)
                             SectionCard(
                                 syncClient = syncClient,
                                 group = group,
-                                isActive = isLiveActive && group.contains(uiState.activeSectionId),
+                                isActive = isActive,
+                                isHighlighted = isHighlighted,
+                                highlightDurationMs = (minOf(0.28, syncClient.sectionTransitionDuration) * 1000.0).roundToInt(),
                                 isEnqueued = isLiveActive && group.contains(uiState.enqueuedSectionId),
+                                isPlaying = isLiveActive && transportClock.isPlaying,
+                                activeSectionId = uiState.activeSectionId,
                                 activePartIndex = if (isLiveActive) group.activePartIndex(uiState.activeSectionId) else null,
                                 settings = uiState.settings,
                                 notationMode = uiState.settings.effectiveNotationMode(songId),
@@ -1216,7 +1326,7 @@ private fun StructuredChartScrollView(
                                 currentColumn = 0,
                                 onMoveColumn = {},
                                 onPracticeTap = if (uiState.isPracticeModeActive) {
-                                    { syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection) }
+                                    { syncClient.practiceEngine.selectOrQueueSection(group.primaryArrangementSection) }
                                 } else null,
                                 singleColumnCardWidthDp = if (uiState.settings.splitLongSectionsInSingleColumn) singleColCardWidthDp else null,
                                 modifier = Modifier.onGloballyPositioned { coords ->
@@ -1303,7 +1413,11 @@ private fun SectionCard(
     syncClient: JellySyncClient,
     group: GroupedChartSection,
     isActive: Boolean,
+    isHighlighted: Boolean,
+    highlightDurationMs: Int,
     isEnqueued: Boolean,
+    isPlaying: Boolean,
+    activeSectionId: String?,
     activePartIndex: Int?,
     settings: com.peanutbutter.jelly.sync.MusicianViewSettings,
     notationMode: ChordNotationMode,
@@ -1319,12 +1433,24 @@ private fun SectionCard(
 ) {
     val theme = settings.stageTheme
     val accent = parseHexColor(group.primaryArrangementSection.colorHex) ?: JellyTheme.pbBlue
-    val bgColor = JellyTheme.cardBackground(theme, isActive)
+    val beatFlash = rememberQueuedBeatFlash(syncClient, isActive = isEnqueued, isPlaying = isPlaying)
+    val animSpec = tween<Color>(durationMillis = highlightDurationMs.coerceAtLeast(150), easing = EaseOut)
+    val targetBgColor = JellyTheme.cardBackground(theme, isHighlighted)
+    val bgColor by animateColorAsState(targetValue = targetBgColor, animationSpec = animSpec, label = "cardBg")
+    val targetHeaderBgColor = JellyTheme.cardHeaderBackground(theme, accent, isHighlighted)
+    val headerBgColor by animateColorAsState(targetValue = targetHeaderBgColor, animationSpec = animSpec, label = "headerBg")
+    val targetBorderColor = if (isHighlighted) accent else JellyTheme.divider(theme)
+    val animatedBorderColor by animateColorAsState(targetValue = targetBorderColor, animationSpec = animSpec, label = "cardBorder")
     val borderColor = when {
-        isEnqueued -> JellyTheme.pbAmber
-        isActive -> accent
-        else -> JellyTheme.divider(theme)
+        isEnqueued -> if (beatFlash && theme != StageTheme.LIGHT) Color.White else JellyTheme.pbQueuedCyan
+        else -> animatedBorderColor
     }
+    val targetDividerColor = if (isHighlighted) accent.copy(alpha = 0.35f) else JellyTheme.divider(theme)
+    val dividerColor by animateColorAsState(targetValue = targetDividerColor, animationSpec = animSpec, label = "headerDiv")
+    val queuedTintColor = if (isEnqueued) {
+        if (beatFlash) JellyTheme.pbQueuedFillFlash.copy(alpha = if (theme == StageTheme.LIGHT) 0.24f else 0.30f)
+        else JellyTheme.pbQueuedFillRest.copy(alpha = if (theme == StageTheme.LIGHT) 0.12f else 0.16f)
+    } else Color.Transparent
     var menuExpanded by remember { mutableStateOf(false) }
 
     Box(modifier = modifier) {
@@ -1333,8 +1459,9 @@ private fun SectionCard(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .background(bgColor)
+                .then(if (isEnqueued) Modifier.background(queuedTintColor) else Modifier)
                 .border(
-                    width = if (isEnqueued || isActive) 2.dp else 1.dp,
+                    width = if (isEnqueued || isHighlighted) 2.dp else 1.dp,
                     color = borderColor,
                     shape = RoundedCornerShape(8.dp),
                 )
@@ -1355,7 +1482,7 @@ private fun SectionCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(JellyTheme.cardHeaderBackground(theme, accent, isActive))
+                    .background(headerBgColor)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1408,24 +1535,25 @@ private fun SectionCard(
                 }
                 if (isEnqueued) {
                     Text(
-                        text = "QUEUED",
+                        text = "NEXT",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
                         color = Color.Black,
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .background(JellyTheme.pbAmber)
+                            .background(if (beatFlash) Color.White else JellyTheme.pbQueuedCyan)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
-            HorizontalDivider(color = if (isActive) accent.copy(alpha = 0.35f) else JellyTheme.divider(theme))
+            HorizontalDivider(color = dividerColor)
 
             // Body Container (progress fill lives ONLY here)
             Box(modifier = Modifier.fillMaxWidth()) {
                 if (isActive && settings.showSectionProgressFill) {
                     SectionProgressFillBackground(
                         syncClient = syncClient,
+                        activeSectionId = activeSectionId,
                         fillColor = JellyTheme.sectionProgressFillColor(
                             theme = theme,
                             accent = accent,
@@ -1560,6 +1688,7 @@ private fun splitLinesForWideCard(
 @Composable
 private fun SectionProgressFillBackground(
     syncClient: JellySyncClient,
+    activeSectionId: String?,
     fillColor: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -1571,13 +1700,16 @@ private fun SectionProgressFillBackground(
             progress = 0f
             return@LaunchedEffect
         }
+        var lastSectionId: String? = null
+        var lastToken = -1
+        var highWater = 0f
         while (isActive) {
             withFrameNanos { _ ->
                 val nowNanos = System.nanoTime()
                 val pc = syncClient.progressClock
                 val start = pc.activeSectionStartTime
-                val duration = pc.activeSectionDuration
-                progress = if (start != null && duration != null && duration > 0.05) {
+                val duration = pc.activeSectionFillDuration ?: pc.activeSectionDuration
+                val raw = if (start != null && duration != null && duration > 0.05) {
                     val est = pc.currentEstimatedSongTime(nowNanos)
                     ((est - start) / duration).toFloat().coerceIn(0f, 1f)
                 } else {
@@ -1601,6 +1733,15 @@ private fun SectionProgressFillBackground(
                         0f
                     }
                 }
+                val token = pc.discontinuityToken
+                if (activeSectionId != lastSectionId || token != lastToken) {
+                    lastSectionId = activeSectionId
+                    lastToken = token
+                    highWater = raw
+                } else if (raw > highWater) {
+                    highWater = raw
+                }
+                progress = highWater
             }
         }
     }
@@ -1609,10 +1750,12 @@ private fun SectionProgressFillBackground(
         Box(modifier = modifier) {
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(progress)
-                    .background(fillColor)
-                    .align(Alignment.CenterStart),
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = progress
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                    }
+                    .background(fillColor),
             )
         }
     }
@@ -1720,7 +1863,7 @@ private fun WrappingChordLineView(
     notationMode: ChordNotationMode,
     accidentalPreference: AccidentalPreference,
 ) {
-    val chordGap = (fontSize * 0.6f).coerceAtLeast(10f).dp
+    val chordGap = (fontSize * 0.35f).coerceAtLeast(6f).dp
     val styledChords = remember(segments, chartBaseKey, effectiveLiveKey, capo, notationMode, accidentalPreference, fontSize) {
         segments.map { seg ->
             seg.chord?.takeIf { it.isNotEmpty() }?.let { raw ->
@@ -1739,17 +1882,16 @@ private fun WrappingChordLineView(
 
     if (!showLyrics) {
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy((fontSize * 0.8f).coerceAtLeast(14f).dp),
+            horizontalArrangement = Arrangement.spacedBy((fontSize * 0.65f).coerceAtLeast(12f).dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             for (styled in styledChords) {
                 if (styled != null) {
                     Text(
                         text = styled,
-                        fontSize = (fontSize * 0.88f).sp,
+                        fontSize = (fontSize * 0.86f).sp,
                         lineHeight = (fontSize * 1.25f).sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
                         color = chordColor,
                         maxLines = 1,
                     )
@@ -1796,13 +1938,24 @@ private fun WrappingChordLineView(
                     ) {
                         unit.forEachIndexed { pieceIdx, seg ->
                             val isLast = unitIdx == wordUnits.lastIndex && pieceIdx == unit.lastIndex
+                            val styledChord = seg.chord?.let { styledByRaw[it] }
+                            val hasChord = styledChord != null && styledChord.isNotEmpty()
+                            val nextSeg = unit.getOrNull(pieceIdx + 1)
+                            val continuesMidWord = hasChord &&
+                                nextSeg != null &&
+                                seg.lyric.isNotEmpty() &&
+                                nextSeg.lyric.isNotEmpty() &&
+                                seg.lyric.last() !in setOf(' ', '\t', '-', '—', '–') &&
+                                nextSeg.lyric.first() !in setOf(' ', '\t', '-', '—', '–')
+                            val midWordGap = (fontSize * 0.22f).coerceAtLeast(4f).dp
                             ChordLyricPiece(
-                                styledChord = seg.chord?.let { styledByRaw[it] },
+                                styledChord = styledChord,
                                 lyric = seg.lyric,
                                 fontSize = fontSize,
                                 chordColor = chordColor,
                                 chordSpacerHeight = chordSpacerHeight,
-                                chordTrailingGap = if (isLast) 0.dp else chordGap,
+                                chordTrailingGap = if (isLast) 0.dp else if (continuesMidWord) midWordGap else chordGap,
+                                continuesMidWord = continuesMidWord,
                             )
                         }
                     }
@@ -1820,28 +1973,72 @@ private fun ChordLyricPiece(
     chordColor: Color,
     chordSpacerHeight: Dp,
     chordTrailingGap: Dp,
+    continuesMidWord: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    Column(horizontalAlignment = Alignment.Start, modifier = modifier) {
-        if (styledChord != null && styledChord.isNotEmpty()) {
+    val hasChord = styledChord != null && styledChord.isNotEmpty()
+    val hasLyric = lyric.isNotEmpty()
+    val gapPx = with(LocalDensity.current) { if (hasChord) chordTrailingGap.roundToPx() else 0 }
+    val vSpacingPx = with(LocalDensity.current) { 2.dp.roundToPx() }
+
+    Layout(
+        modifier = modifier,
+        content = {
+            if (hasChord) {
+                Text(
+                    text = styledChord!!,
+                    fontSize = (fontSize * 0.86f).sp,
+                    lineHeight = (fontSize * 1.25f).sp,
+                    fontWeight = FontWeight.Bold,
+                    color = chordColor,
+                    maxLines = 1,
+                    modifier = Modifier.padding(end = chordTrailingGap),
+                )
+            } else {
+                Spacer(Modifier.height(chordSpacerHeight))
+            }
             Text(
-                text = styledChord,
-                fontSize = (fontSize * 0.88f).sp,
-                lineHeight = (fontSize * 1.25f).sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = chordColor,
+                text = lyric.ifEmpty { " " },
+                fontSize = fontSize.sp,
                 maxLines = 1,
-                modifier = Modifier.padding(end = chordTrailingGap),
             )
-        } else {
-            Spacer(Modifier.height(chordSpacerHeight))
+            if (continuesMidWord) {
+                Text(
+                    text = "-",
+                    fontSize = fontSize.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                    maxLines = 1,
+                )
+            }
+        },
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val chordPlaceable = measurables[0].measure(loose)
+        val lyricPlaceable = measurables[1].measure(loose)
+        val hyphenPlaceable = if (measurables.size > 2) measurables[2].measure(loose) else null
+
+        val width = maxOf(chordPlaceable.width, lyricPlaceable.width)
+        val height = chordPlaceable.height + vSpacingPx + lyricPlaceable.height
+        layout(width, height) {
+            chordPlaceable.placeRelative(0, 0)
+            val chordVisualWidth = if (hasChord) (chordPlaceable.width - gapPx).coerceAtLeast(0) else 0
+            val lyricX = if (hasChord && hasLyric && chordVisualWidth > lyricPlaceable.width) {
+                ((chordVisualWidth - lyricPlaceable.width) / 2).coerceAtLeast(0)
+            } else {
+                0
+            }
+            val lyricY = chordPlaceable.height + vSpacingPx
+            lyricPlaceable.placeRelative(lyricX, lyricY)
+
+            if (hyphenPlaceable != null) {
+                val rightStart = lyricX + lyricPlaceable.width
+                val rightGap = width - rightStart
+                if (rightGap >= hyphenPlaceable.width + 4) {
+                    val hyphenX = rightStart + (rightGap - hyphenPlaceable.width) / 2
+                    hyphenPlaceable.placeRelative(hyphenX, lyricY)
+                }
+            }
         }
-        Text(
-            text = lyric.ifEmpty { " " },
-            fontSize = fontSize.sp,
-            maxLines = 1,
-        )
     }
 }
 
@@ -1893,6 +2090,7 @@ private fun PdfChartView(
     chart: SongChart,
     resolvedSections: List<ResolvedChartSection>,
     activeSectionId: String?,
+    preScrollSectionId: String? = null,
     manualScrollSectionId: String?,
     showAnnotations: Boolean,
     isEditingInk: Boolean,
@@ -1949,12 +2147,29 @@ private fun PdfChartView(
         }
     }
 
+    var lastScrolledSectionId by remember(songId, scrollDirection) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(preScrollSectionId, scrollDirection) {
+        if (scrollDirection == PdfScrollDirection.VERTICAL) {
+            val pre = preScrollSectionId ?: return@LaunchedEffect
+            if (pre != lastScrolledSectionId) {
+                lastScrolledSectionId = pre
+                scrollToArrangementSection(pre)
+            }
+        }
+    }
+
     LaunchedEffect(activeSectionId, scrollDirection) {
-        activeSectionId?.let { scrollToArrangementSection(it) }
+        val active = activeSectionId ?: return@LaunchedEffect
+        if (active != lastScrolledSectionId) {
+            lastScrolledSectionId = active
+            scrollToArrangementSection(active)
+        }
     }
 
     LaunchedEffect(manualScrollSectionId, scrollDirection) {
         manualScrollSectionId?.let {
+            lastScrolledSectionId = it
             scrollToArrangementSection(it)
             onClearManualScroll()
         }
@@ -2369,10 +2584,10 @@ private fun InkToolbar(
     }
 }
 
-private enum class JellySettingsTab(val label: String) {
-    CHART_AND_DISPLAY("Chart & Display"),
-    LIVE_SYNC_AND_PARTS("Live Sync & Parts"),
-    STORAGE_AND_ABOUT("Storage & About"),
+private enum class JellySettingsTab(val label: String, val compactLabel: String) {
+    CHART_AND_DISPLAY("Chart & Display", "Display"),
+    LIVE_SYNC_AND_PARTS("Live Sync & Parts", "Live Sync"),
+    STORAGE_AND_ABOUT("Storage & About", "Storage"),
 }
 
 @Composable
@@ -2764,6 +2979,7 @@ private fun FullSettingsDialog(
 ) {
     val s = uiState.settings
     val theme = s.stageTheme
+    val isCompactPhone = LocalConfiguration.current.screenWidthDp < 600
     var selectedTab by remember { mutableStateOf(JellySettingsTab.CHART_AND_DISPLAY) }
 
     Dialog(
@@ -2773,9 +2989,18 @@ private fun FullSettingsDialog(
         ConfigureDialogSystemBars(theme.isDark)
         Column(
             modifier = Modifier
-                .widthIn(min = 340.dp, max = 720.dp)
-                .fillMaxWidth(0.92f)
-                .heightIn(min = 420.dp, max = 640.dp)
+                .then(
+                    if (isCompactPhone) {
+                        Modifier
+                            .fillMaxWidth(0.96f)
+                            .fillMaxHeight(0.90f)
+                    } else {
+                        Modifier
+                            .widthIn(min = 340.dp, max = 720.dp)
+                            .fillMaxWidth(0.92f)
+                            .heightIn(min = 420.dp, max = 640.dp)
+                    }
+                )
                 .clip(RoundedCornerShape(12.dp))
                 .background(JellyTheme.modalBackground(theme))
                 .border(1.dp, JellyTheme.controlBorder(theme), RoundedCornerShape(12.dp)),
@@ -2806,15 +3031,14 @@ private fun FullSettingsDialog(
             }
             HorizontalDivider(color = JellyTheme.divider(theme))
 
-            // Sidebar + Detail Pane
-            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                Column(
+            // Sidebar + Detail Pane (horizontal tab strip on phones)
+            if (isCompactPhone) {
+                Row(
                     modifier = Modifier
-                        .width(190.dp)
-                        .fillMaxHeight()
+                        .fillMaxWidth()
                         .background(JellyTheme.modalSidebarBackground(theme))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     for (tab in JellySettingsTab.entries) {
                         val isSelected = selectedTab == tab
@@ -2825,23 +3049,24 @@ private fun FullSettingsDialog(
                         }
                         Row(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .weight(1f)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (isSelected) JellyTheme.pbBlue else Color.Transparent)
                                 .clickable { selectedTab = tab }
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            horizontalArrangement = Arrangement.Center,
                         ) {
                             Icon(
                                 imageVector = tabIcon,
                                 contentDescription = null,
                                 tint = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(17.dp),
+                                modifier = Modifier.size(15.dp),
                             )
+                            Spacer(Modifier.width(5.dp))
                             Text(
-                                text = tab.label,
-                                fontSize = 13.sp,
+                                text = tab.compactLabel,
+                                fontSize = 12.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                 color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
@@ -2850,15 +3075,15 @@ private fun FullSettingsDialog(
                         }
                     }
                 }
-                VerticalDivider(color = JellyTheme.divider(theme))
+                HorizontalDivider(color = JellyTheme.divider(theme))
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     when (selectedTab) {
                         JellySettingsTab.CHART_AND_DISPLAY -> ChartAndDisplayTab(
@@ -2877,6 +3102,80 @@ private fun FullSettingsDialog(
                             theme = theme,
                             onRequestClearCache = onRequestClearCache,
                         )
+                    }
+                }
+            } else {
+                Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .width(190.dp)
+                            .fillMaxHeight()
+                            .background(JellyTheme.modalSidebarBackground(theme))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (tab in JellySettingsTab.entries) {
+                            val isSelected = selectedTab == tab
+                            val tabIcon = when (tab) {
+                                JellySettingsTab.CHART_AND_DISPLAY -> Icons.Default.MusicNote
+                                JellySettingsTab.LIVE_SYNC_AND_PARTS -> Icons.Default.Podcasts
+                                JellySettingsTab.STORAGE_AND_ABOUT -> Icons.Default.Storage
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSelected) JellyTheme.pbBlue else Color.Transparent)
+                                    .clickable { selectedTab = tab }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            ) {
+                                Icon(
+                                    imageVector = tabIcon,
+                                    contentDescription = null,
+                                    tint = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    VerticalDivider(color = JellyTheme.divider(theme))
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
+                        when (selectedTab) {
+                            JellySettingsTab.CHART_AND_DISPLAY -> ChartAndDisplayTab(
+                                syncClient = syncClient,
+                                uiState = uiState,
+                                currentSongId = currentSongId,
+                                theme = theme,
+                            )
+                            JellySettingsTab.LIVE_SYNC_AND_PARTS -> LiveSyncAndPartsTab(
+                                syncClient = syncClient,
+                                uiState = uiState,
+                                theme = theme,
+                            )
+                            JellySettingsTab.STORAGE_AND_ABOUT -> StorageAndAboutTab(
+                                syncClient = syncClient,
+                                theme = theme,
+                                onRequestClearCache = onRequestClearCache,
+                            )
+                        }
                     }
                 }
             }
@@ -3285,6 +3584,122 @@ private fun StorageAndAboutTab(
     val versionName = packageInfo?.versionName ?: "1.0.0"
     val versionCode = packageInfo?.let { PackageInfoCompat.getLongVersionCode(it).toInt() } ?: 1
     val updateState by syncClient.updateManager.state.collectAsState()
+    val uiState by syncClient.uiState.collectAsState()
+    val practiceSetIds by syncClient.practiceStore.availableSetlistIds.collectAsState()
+    val practiceUsage = remember(practiceSetIds) { syncClient.practiceStore.formattedTotalDiskUsage() }
+    var isDeleteAllPracticeConfirmOpen by remember { mutableStateOf(false) }
+
+    SettingsCard(title = "Practice Audio", theme = theme) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Downloaded Stems", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "${practiceSetIds.size} ${if (practiceSetIds.size == 1) "set" else "sets"} • $practiceUsage",
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                color = JellyTheme.mutedText(theme),
+            )
+        }
+
+        InlineDropdownRow(
+            label = "Auto-Purge Past Practice Audio",
+            options = listOf(
+                0 to "Never",
+                3 to "After 3 Days",
+                7 to "After 7 Days",
+                14 to "After 14 Days",
+                30 to "After 30 Days",
+            ),
+            selected = uiState.settings.autoPurgePracticeDays,
+            theme = theme,
+            menuBackground = JellyTheme.modalBackground(theme),
+            onSelect = { days ->
+                syncClient.updateSettings { it.copy(autoPurgePracticeDays = days) }
+                syncClient.purgeExpiredPracticeAudio()
+            },
+        )
+
+        Text(
+            text = "Only deletes practice audio stems for past sets. Setlists, charts, Library songs, and Ink notes are kept, and stems can be re-downloaded anytime.",
+            fontSize = 12.sp,
+            color = JellyTheme.mutedText(theme),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = { syncClient.purgeExpiredPracticeAudio(includeAllPast = true) },
+                enabled = practiceSetIds.isNotEmpty(),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Default.Delete, contentDescription = null, tint = JellyTheme.pbRed, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Delete Past Audio",
+                    color = JellyTheme.pbRed,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Button(
+                onClick = { isDeleteAllPracticeConfirmOpen = true },
+                enabled = practiceSetIds.isNotEmpty(),
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = JellyTheme.pbRed,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Delete All Audio",
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    if (isDeleteAllPracticeConfirmOpen) {
+        AlertDialog(
+            onDismissRequest = { isDeleteAllPracticeConfirmOpen = false },
+            title = { Text("Delete All Practice Audio?") },
+            text = {
+                ConfigureDialogSystemBars(theme.isDark)
+                Text(
+                    "This removes all downloaded practice stems ($practiceUsage across ${practiceSetIds.size} ${if (practiceSetIds.size == 1) "set" else "sets"}) from this device. Your setlists, charts, Library songs, and Ink notes will be kept, and stems can be re-downloaded anytime."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        syncClient.exitPracticeMode()
+                        syncClient.practiceStore.deleteAllPracticeAudio()
+                        isDeleteAllPracticeConfirmOpen = false
+                    }
+                ) {
+                    Text("Delete All Audio", color = JellyTheme.pbRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { isDeleteAllPracticeConfirmOpen = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 
     SettingsCard(title = "Offline Cache", theme = theme) {
         Text(

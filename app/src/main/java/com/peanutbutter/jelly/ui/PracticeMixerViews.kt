@@ -107,113 +107,35 @@ fun PracticeTransportBar(
     val hasNext = uiState.viewedSongIndex + 1 < songs.size
     val sections = uiState.currentViewedSong?.sections.orEmpty()
 
+    val isCompactPhone = LocalConfiguration.current.screenWidthDp < 600
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(PracticeBarBg),
     ) {
         HorizontalDivider(color = Color(0xFF2E2E2E))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Previous Song
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(PracticeBtnBg)
-                    .border(1.dp, PracticeBtnBorder, RoundedCornerShape(8.dp))
-                    .clickable(enabled = hasPrev) { syncClient.selectSong(uiState.viewedSongIndex - 1) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Default.SkipPrevious,
-                    contentDescription = "Previous Song",
-                    tint = if (hasPrev) Color.White else Color.White.copy(alpha = 0.35f),
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            // Play / Pause (matches iPad: solid pbBlue when paused, solid pbGreen when playing)
-            Box(
-                modifier = Modifier
-                    .size(width = 44.dp, height = 36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (isPlaying) JellyTheme.pbGreen else JellyTheme.pbBlue)
-                    .clickable { engine.togglePlayPause() },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isLoadingAudio) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(18.dp),
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = Color.White,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-
-            // Next Song
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(PracticeBtnBg)
-                    .border(1.dp, PracticeBtnBorder, RoundedCornerShape(8.dp))
-                    .clickable(enabled = hasNext) { syncClient.selectSong(uiState.viewedSongIndex + 1) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Default.SkipNext,
-                    contentDescription = "Next Song",
-                    tint = if (hasNext) Color.White else Color.White.copy(alpha = 0.35f),
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            // Loop Section
+        if (isCompactPhone) {
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (isLooping) JellyTheme.pbAmber.copy(alpha = 0.20f) else PracticeBtnBg)
-                    .border(
-                        1.dp,
-                        if (isLooping) JellyTheme.pbAmber.copy(alpha = 0.65f) else PracticeBtnBorder,
-                        RoundedCornerShape(8.dp),
-                    )
-                    .clickable { engine.toggleLoopSection() }
-                    .padding(horizontal = 10.dp),
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    Icons.Default.Repeat,
-                    contentDescription = "Loop",
-                    tint = if (isLooping) JellyTheme.pbAmberText else Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "Loop",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Black,
-                    color = if (isLooping) JellyTheme.pbAmberText else Color.White,
-                )
+                PracticePrevButton(enabled = hasPrev) { syncClient.selectSong(uiState.viewedSongIndex - 1) }
+                PracticePlayButton(isPlaying = isPlaying, isLoadingAudio = isLoadingAudio) { engine.togglePlayPause() }
+                PracticeNextButton(enabled = hasNext) { syncClient.selectSong(uiState.viewedSongIndex + 1) }
+                PracticeLoopButton(isLooping = isLooping) { engine.toggleLoopSection() }
+                Spacer(modifier = Modifier.weight(1f))
+                PracticeMixerToggleButton(isOpen = uiState.isPracticeMixerOpen) { syncClient.togglePracticeMixer() }
             }
-
-            // Isolated timeline scrub bar
-            Box(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+            ) {
                 PracticeTimelineScrubBar(
                     playhead = engine.playhead,
                     duration = duration,
@@ -221,43 +143,169 @@ fun PracticeTransportBar(
                     onSeek = { engine.seek(it) },
                 )
             }
-
-            // Mixer toggle button
+        } else {
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (uiState.isPracticeMixerOpen) JellyTheme.pbBlue.copy(alpha = 0.22f) else PracticeBtnBg)
-                    .border(
-                        1.dp,
-                        if (uiState.isPracticeMixerOpen) JellyTheme.pbBlue.copy(alpha = 0.70f) else PracticeBtnBorder,
-                        RoundedCornerShape(8.dp),
-                    )
-                    .clickable { syncClient.togglePracticeMixer() }
-                    .padding(horizontal = 12.dp),
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    Icons.Default.Tune,
-                    contentDescription = "Mixer",
-                    tint = if (uiState.isPracticeMixerOpen) JellyTheme.pbBlue else Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "Mixer",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Black,
-                    color = if (uiState.isPracticeMixerOpen) JellyTheme.pbBlue else Color.White,
-                )
-                Icon(
-                    imageVector = if (uiState.isPracticeMixerOpen) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
-                    contentDescription = null,
-                    tint = if (uiState.isPracticeMixerOpen) JellyTheme.pbBlue else Color.White,
-                    modifier = Modifier.size(16.dp),
-                )
+                PracticePrevButton(enabled = hasPrev) { syncClient.selectSong(uiState.viewedSongIndex - 1) }
+                PracticePlayButton(isPlaying = isPlaying, isLoadingAudio = isLoadingAudio) { engine.togglePlayPause() }
+                PracticeNextButton(enabled = hasNext) { syncClient.selectSong(uiState.viewedSongIndex + 1) }
+                PracticeLoopButton(isLooping = isLooping) { engine.toggleLoopSection() }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    PracticeTimelineScrubBar(
+                        playhead = engine.playhead,
+                        duration = duration,
+                        sections = sections,
+                        onSeek = { engine.seek(it) },
+                    )
+                }
+
+                PracticeMixerToggleButton(isOpen = uiState.isPracticeMixerOpen) { syncClient.togglePracticeMixer() }
             }
         }
+    }
+}
+
+@Composable
+private fun PracticePrevButton(enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(PracticeBtnBg)
+            .border(1.dp, PracticeBtnBorder, RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Default.SkipPrevious,
+            contentDescription = "Previous Song",
+            tint = if (enabled) Color.White else Color.White.copy(alpha = 0.35f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun PracticePlayButton(isPlaying: Boolean, isLoadingAudio: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(width = 44.dp, height = 36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isPlaying) JellyTheme.pbGreen else JellyTheme.pbBlue)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isLoadingAudio) {
+            CircularProgressIndicator(
+                color = Color.White,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp),
+            )
+        } else {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PracticeNextButton(enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(PracticeBtnBg)
+            .border(1.dp, PracticeBtnBorder, RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Default.SkipNext,
+            contentDescription = "Next Song",
+            tint = if (enabled) Color.White else Color.White.copy(alpha = 0.35f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun PracticeLoopButton(isLooping: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isLooping) JellyTheme.pbAmber.copy(alpha = 0.20f) else PracticeBtnBg)
+            .border(
+                1.dp,
+                if (isLooping) JellyTheme.pbAmber.copy(alpha = 0.65f) else PracticeBtnBorder,
+                RoundedCornerShape(8.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            Icons.Default.Repeat,
+            contentDescription = "Loop",
+            tint = if (isLooping) JellyTheme.pbAmberText else Color.White,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = "Loop",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Black,
+            color = if (isLooping) JellyTheme.pbAmberText else Color.White,
+        )
+    }
+}
+
+@Composable
+private fun PracticeMixerToggleButton(isOpen: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isOpen) JellyTheme.pbBlue.copy(alpha = 0.22f) else PracticeBtnBg)
+            .border(
+                1.dp,
+                if (isOpen) JellyTheme.pbBlue.copy(alpha = 0.70f) else PracticeBtnBorder,
+                RoundedCornerShape(8.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            Icons.Default.Tune,
+            contentDescription = "Mixer",
+            tint = if (isOpen) JellyTheme.pbBlue else Color.White,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = "Mixer",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Black,
+            color = if (isOpen) JellyTheme.pbBlue else Color.White,
+        )
+        Icon(
+            imageVector = if (isOpen) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+            contentDescription = null,
+            tint = if (isOpen) JellyTheme.pbBlue else Color.White,
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 
@@ -294,6 +342,7 @@ private fun PracticeTimelineScrubBar(
                 .height(28.dp)
                 .pointerInput(safeDuration) {
                     detectTapGestures { offset ->
+                        if (size.width <= 0) return@detectTapGestures
                         val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                         onSeek(frac * safeDuration)
                     }
@@ -301,9 +350,11 @@ private fun PracticeTimelineScrubBar(
                 .pointerInput(safeDuration) {
                     detectDragGestures(
                         onDragStart = { offset ->
+                            if (size.width <= 0) return@detectDragGestures
                             dragFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                         },
                         onDrag = { change, _ ->
+                            if (size.width <= 0) return@detectDragGestures
                             change.consume()
                             dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                         },
@@ -317,6 +368,7 @@ private fun PracticeTimelineScrubBar(
             contentAlignment = Alignment.CenterStart,
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                if (size.width <= 1f) return@Canvas
                 val trackH = 6.dp.toPx()
                 val cy = size.height / 2f
                 drawRoundRect(
@@ -342,10 +394,12 @@ private fun PracticeTimelineScrubBar(
                     size = Size(fillW, trackH),
                     cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
                 )
+                val thumbR = minOf(7.dp.toPx(), size.width / 2f)
+                val maxThumbX = maxOf(thumbR, size.width - thumbR)
                 drawCircle(
                     color = Color.White,
-                    radius = 7.dp.toPx(),
-                    center = Offset(fillW.coerceIn(7.dp.toPx(), size.width - 7.dp.toPx()), cy),
+                    radius = thumbR,
+                    center = Offset(fillW.coerceIn(thumbR, maxThumbX), cy),
                 )
             }
         }

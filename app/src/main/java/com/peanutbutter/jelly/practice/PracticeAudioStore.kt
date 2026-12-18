@@ -17,6 +17,13 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
+data class PracticeArchiveImportResult(
+    val bundle: JellySetlistBundle,
+    val manifest: PracticeSetManifest,
+    val pdfsBySongId: Map<String, ByteArray> = emptyMap(),
+    val variantPdfsById: Map<String, ByteArray> = emptyMap(),
+)
+
 class PracticeAudioStore(context: Context) {
     private val appContext = context.applicationContext
     private val rootDir: File = File(appContext.filesDir, "JellyPracticeAudio").apply { mkdirs() }
@@ -43,8 +50,16 @@ class PracticeAudioStore(context: Context) {
 
     fun manifestFile(setlistId: String): File = File(setlistDirectory(setlistId), "manifest.json")
 
-    fun stemFile(setlistId: String, songId: String, stemId: String): File =
-        File(File(File(setlistDirectory(setlistId), "stems"), songId), "$stemId.m4a")
+    fun stemFile(setlistId: String, songId: String, stemId: String): File {
+        val stemsDir = File(setlistDirectory(setlistId), "stems")
+        val primary = File(File(stemsDir, songId), "$stemId.m4a")
+        if (primary.exists()) return primary
+        val lower = File(File(stemsDir, songId.lowercase()), "$stemId.m4a")
+        if (lower.exists()) return lower
+        val upper = File(File(stemsDir, songId.uppercase()), "$stemId.m4a")
+        if (upper.exists()) return upper
+        return primary
+    }
 
     fun hasPracticeAudio(setlistId: String): Boolean = _availableSetlistIds.value.contains(setlistId)
 
@@ -104,6 +119,12 @@ class PracticeAudioStore(context: Context) {
     fun formattedDiskUsage(setlistId: String): String =
         Formatter.formatFileSize(appContext, diskUsageBytes(setlistId))
 
+    fun totalDiskUsageBytes(): Long =
+        _availableSetlistIds.value.sumOf { diskUsageBytes(it) }
+
+    fun formattedTotalDiskUsage(): String =
+        Formatter.formatFileSize(appContext, totalDiskUsageBytes())
+
     fun deletePracticeAudio(setlistId: String) {
         setlistDirectory(setlistId).deleteRecursively()
         manifestCache.remove(setlistId)
@@ -144,10 +165,10 @@ class PracticeAudioStore(context: Context) {
         }
     }
 
-    fun importJellyPracticeArchive(archiveBytes: ByteArray): Pair<JellySetlistBundle, PracticeSetManifest> =
+    fun importJellyPracticeArchive(archiveBytes: ByteArray): PracticeArchiveImportResult =
         importJellyPracticeArchive(ByteArrayInputStream(archiveBytes))
 
-    fun importJellyPracticeArchive(inputStream: InputStream): Pair<JellySetlistBundle, PracticeSetManifest> {
+    fun importJellyPracticeArchive(inputStream: InputStream): PracticeArchiveImportResult {
         val stagingDir = File(appContext.cacheDir, "jellypractice_${UUID.randomUUID()}").apply { mkdirs() }
         try {
             val canonicalStaging = stagingDir.canonicalPath
@@ -203,8 +224,27 @@ class PracticeAudioStore(context: Context) {
                 }
             }
 
+            val pdfsBySongId = mutableMapOf<String, ByteArray>()
+            File(stagingDir, "pdfs").listFiles()?.forEach { f ->
+                if (f.isFile && f.extension.equals("pdf", ignoreCase = true)) {
+                    pdfsBySongId[f.nameWithoutExtension.lowercase()] = f.readBytes()
+                }
+            }
+
+            val variantPdfsById = mutableMapOf<String, ByteArray>()
+            File(stagingDir, "variant_pdfs").listFiles()?.forEach { f ->
+                if (f.isFile && f.extension.equals("pdf", ignoreCase = true)) {
+                    variantPdfsById[f.nameWithoutExtension.lowercase()] = f.readBytes()
+                }
+            }
+
             refreshIndex()
-            return bundle to manifest
+            return PracticeArchiveImportResult(
+                bundle = bundle,
+                manifest = manifest,
+                pdfsBySongId = pdfsBySongId,
+                variantPdfsById = variantPdfsById,
+            )
         } finally {
             stagingDir.deleteRecursively()
         }
